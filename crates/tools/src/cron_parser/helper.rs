@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Weekday};
+use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc, Weekday};
 use cron::Schedule;
 
 pub const DEFAULT_DATE_FORMAT: &str = "yyyy-MM-dd ddd HH:mm:ss";
@@ -11,6 +11,10 @@ pub const DEFAULT_EXPR_WITHOUT_SECONDS: &str = "* * * * *";
 pub enum CronParseError {
     #[error("非法 Cron 表达式")]
     InvalidExpression,
+    #[error("未勾选「包含秒字段」时需要五个字段")]
+    ExpectedFiveFields,
+    #[error("勾选「包含秒字段」时需要六个字段，可在末尾追加年份")]
+    ExpectedSecondsField,
     #[error("预览条数无效")]
     InvalidCount,
 }
@@ -19,6 +23,7 @@ pub enum CronParseError {
 pub struct CronParseResult {
     pub description: String,
     pub next: Vec<String>,
+    pub(super) first_run: Option<DateTime<Utc>>,
 }
 
 impl CronParseResult {
@@ -65,7 +70,7 @@ fn parse_cron_after<Tz: TimeZone>(
         return Err(CronParseError::InvalidCount);
     }
 
-    let normalized = normalize_expression(expression, include_seconds);
+    let normalized = normalize_expression(expression, include_seconds)?;
     let schedule =
         Schedule::from_str(&normalized).map_err(|_| CronParseError::InvalidExpression)?;
 
@@ -75,34 +80,31 @@ fn parse_cron_after<Tz: TimeZone>(
         date_format
     };
 
-    let next = schedule
-        .after(after)
-        .take(count)
-        .map(|dt| apply_date_format(&dt, pattern))
-        .collect();
+    let mut runs = schedule.after(after).take(count).peekable();
+    let first_run = runs.peek().map(DateTime::to_utc);
+    let next = runs.map(|dt| apply_date_format(&dt, pattern)).collect();
 
     Ok(CronParseResult {
         description: describe_expression(expression, include_seconds),
         next,
+        first_run,
     })
 }
 
-fn normalize_expression(expression: &str, include_seconds: bool) -> String {
-    let n = expression.split_whitespace().count();
-    let with_seconds = if !include_seconds && n == 5 {
-        format!("0 {expression}")
-    } else {
-        expression.to_string()
-    };
-    remap_unix_weekdays(&with_seconds)
+fn normalize_expression(expression: &str, include_seconds: bool) -> Result<String, CronParseError> {
+    match (include_seconds, expression.split_whitespace().count()) {
+        (_, 1) if expression.starts_with('@') => Ok(expression.to_string()),
+        (false, 5) => Ok(remap_unix_weekdays(&format!("0 {expression}"))),
+        (false, 6 | 7) => Err(CronParseError::ExpectedFiveFields),
+        (true, 5) => Err(CronParseError::ExpectedSecondsField),
+        (true, 6 | 7) => Ok(remap_unix_weekdays(expression)),
+        _ => Err(CronParseError::InvalidExpression),
+    }
 }
 
 /// `cron` 0.15 uses Quartz weekdays (1=Sunday). Map Unix/Cronos numbers first:
 /// 0 and 7 = Sunday, 1 = Monday. Names and other fields are left unchanged.
 fn remap_unix_weekdays(expression: &str) -> String {
-    if expression.starts_with('@') {
-        return expression.to_string();
-    }
     let mut fields: Vec<String> = expression.split_whitespace().map(str::to_string).collect();
     if fields.len() < 6 {
         return expression.to_string();
@@ -490,7 +492,8 @@ fn describe_minutes_field(minutes: &str, seconds_absent: bool) -> Option<String>
         return Some(desc);
     }
     if let Some(n) = plain_u32(minutes) {
-        return Some(format!("在每小时的 {n} 分"));
+        let seconds = if seconds_absent { " 0 秒" } else { "" };
+        return Some(format!("在每小时的 {n} 分{seconds}"));
     }
     if let Some((start, end)) = minutes.split_once('-') {
         if !minutes.contains(',') && !minutes.contains('/') {
@@ -799,11 +802,72 @@ mod tests {
     }
 
     #[test]
+    fn preview_tracks_the_next_run_after_one_or_many_seconds() {
+        for elapsed in [0, 1, 9] {
+            let now = start() + chrono::Duration::seconds(elapsed);
+            let preview =
+                parse_cron_after("* * * * * *", true, 5, DEFAULT_DATE_FORMAT, &now).unwrap();
+            assert_eq!(preview.first_run, Some(now + chrono::Duration::seconds(1)));
+            let expected: Vec<_> = (elapsed + 1..=elapsed + 5)
+                .map(|second| format!("2024-01-03 Wed 12:00:{second:02}"))
+                .collect();
+            assert_eq!(preview.next, expected);
+        }
+    }
+
+    #[test]
     fn five_field_produces_non_empty_next_times() {
         let got = parse_cron("* * * * *", false, 5, DEFAULT_DATE_FORMAT).unwrap();
         assert!(!got.description.is_empty());
         assert_eq!(got.next.len(), 5);
         assert!(got.next.iter().all(|item| !item.is_empty()));
+    }
+
+    #[test]
+    fn field_count_must_match_seconds_mode() {
+        for expression in ["30 * * * * *", "0 0 0 1 1 * 2030"] {
+            let err = parse_cron(expression, false, 1, DEFAULT_DATE_FORMAT).unwrap_err();
+            assert!(err.to_string().contains("五个字段"));
+        }
+        let err = parse_cron("30 * * * *", true, 1, DEFAULT_DATE_FORMAT).unwrap_err();
+        assert!(err.to_string().contains("六个字段"));
+    }
+
+    #[test]
+    fn invalid_field_counts_cannot_be_reinterpreted_as_six_fields() {
+        for expression in ["30 * ** **", "30, 40, 50 * * * * *"] {
+            for include_seconds in [false, true] {
+                assert_eq!(
+                    parse_cron(expression, include_seconds, 1, DEFAULT_DATE_FORMAT),
+                    Err(CronParseError::InvalidExpression),
+                    "{expression}, include_seconds={include_seconds}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn seconds_mode_keeps_description_and_preview_in_sync() {
+        let hourly = parsed("30 * * * *", false, 2);
+        assert!(hourly.description.contains("每小时的 30 分 0 秒"));
+        assert_eq!(
+            hourly.next,
+            ["2024-01-03 Wed 12:30:00", "2024-01-03 Wed 13:30:00"]
+        );
+
+        let minutely = parsed("30 * * * * *", true, 2);
+        assert!(minutely.description.contains("每分钟的 30 秒"));
+        assert_eq!(
+            minutely.next,
+            ["2024-01-03 Wed 12:00:30", "2024-01-03 Wed 12:01:30"]
+        );
+    }
+
+    #[test]
+    fn seconds_mode_allows_the_optional_year() {
+        let yearly = parsed("0 0 0 1 1 * 2030", true, 2);
+        assert!(yearly.description.contains("2030"));
+        assert_eq!(yearly.next, ["2030-01-01 Tue 00:00:00"]);
     }
 
     #[test]
@@ -1213,9 +1277,10 @@ mod tests {
     #[test]
     fn legal_shorthand_is_not_placeholder() {
         for expr in ["@daily", "@hourly", "@weekly", "@monthly", "@yearly"] {
-            let got = parse_cron(expr, false, 1, DEFAULT_DATE_FORMAT).unwrap();
+            let got = parsed(expr, false, 1);
             assert_readable(&got.description);
             assert_eq!(got.next.len(), 1);
+            assert_eq!(parsed(expr, true, 1), got);
         }
         let weekly = parse_cron("@weekly", false, 1, DEFAULT_DATE_FORMAT).unwrap();
         assert!(

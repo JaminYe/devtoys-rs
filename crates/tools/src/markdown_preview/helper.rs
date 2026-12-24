@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use devtoys_api::{DataTypeSpec, DetectedPayload, Detector, RawData, TYPE_TEXT};
 use percent_encoding::percent_decode_str;
@@ -712,85 +711,6 @@ fn native_file_path(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(path)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HighlightSpan {
-    pub text: String,
-    pub color: (u8, u8, u8),
-}
-
-const PLAIN_HIGHLIGHT: (u8, u8, u8) = (0x24, 0x29, 0x2f);
-
-pub fn highlight_code(lang: Option<&str>, src: &str) -> Vec<HighlightSpan> {
-    let lang = lang.map(str::trim).filter(|token| !token.is_empty());
-    let Some(lang) = lang else {
-        return plain_highlight(src);
-    };
-    let Some(syntax) = syntax_for(lang) else {
-        return plain_highlight(src);
-    };
-    let ss = syntax_set();
-    let mut highlighter = syntect::easy::HighlightLines::new(syntax, highlight_theme());
-    let mut spans = Vec::new();
-    for line in syntect::util::LinesWithEndings::from(src) {
-        match highlighter.highlight_line(line, ss) {
-            Ok(ranges) => {
-                for (style, text) in ranges {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let fg = style.foreground;
-                    spans.push(HighlightSpan {
-                        text: text.to_string(),
-                        color: (fg.r, fg.g, fg.b),
-                    });
-                }
-            }
-            Err(_) => spans.push(HighlightSpan {
-                text: line.to_string(),
-                color: PLAIN_HIGHLIGHT,
-            }),
-        }
-    }
-    if spans.is_empty() {
-        plain_highlight(src)
-    } else {
-        spans
-    }
-}
-
-fn plain_highlight(src: &str) -> Vec<HighlightSpan> {
-    vec![HighlightSpan {
-        text: src.to_string(),
-        color: PLAIN_HIGHLIGHT,
-    }]
-}
-
-fn syntax_set() -> &'static syntect::parsing::SyntaxSet {
-    static SET: OnceLock<syntect::parsing::SyntaxSet> = OnceLock::new();
-    SET.get_or_init(syntect::parsing::SyntaxSet::load_defaults_newlines)
-}
-
-fn highlight_theme() -> &'static syntect::highlighting::Theme {
-    static THEME: OnceLock<syntect::highlighting::Theme> = OnceLock::new();
-    THEME.get_or_init(|| {
-        let mut themes = syntect::highlighting::ThemeSet::load_defaults();
-        if let Some(theme) = themes.themes.remove("InspiredGitHub") {
-            theme
-        } else {
-            themes
-                .themes
-                .into_values()
-                .next()
-                .expect("syntect default themes")
-        }
-    })
-}
-
-fn syntax_for(lang: &str) -> Option<&'static syntect::parsing::SyntaxReference> {
-    let token = lang.split_whitespace().next().unwrap_or(lang);
-    syntax_set().find_syntax_by_token(token)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1841,48 +1761,6 @@ mod tests {
             }),
             Some("https://example.com")
         );
-    }
-
-    #[test]
-    fn highlight_json_colors_or_splits_spans() {
-        let src = r#"{"a":1}"#;
-        let spans = highlight_code(Some("json"), src);
-        let joined: String = spans.iter().map(|span| span.text.as_str()).collect();
-        assert_eq!(joined, src, "{spans:?}");
-        let color_of = |needle: &str| {
-            spans
-                .iter()
-                .find(|span| span.text.contains(needle))
-                .map(|span| span.color)
-        };
-        let differs = match (
-            color_of("{").or_else(|| color_of("}")),
-            color_of("1").or_else(|| color_of("a")),
-        ) {
-            (Some(brace), Some(lit)) => brace != lit,
-            _ => false,
-        };
-        assert!(
-            spans.len() > 1 || differs,
-            "expected json highlighting, got {spans:?}"
-        );
-    }
-
-    #[test]
-    fn highlight_no_language_is_one_plain_span() {
-        let src = r#"{"a":1}"#;
-        let spans = highlight_code(None, src);
-        assert_eq!(spans.len(), 1, "{spans:?}");
-        assert_eq!(spans[0].text, src);
-        assert_eq!(spans[0].color, PLAIN_HIGHLIGHT);
-    }
-
-    #[test]
-    fn highlight_unknown_language_does_not_panic() {
-        let src = "hello { world }";
-        let spans = highlight_code(Some("not-a-real-lang-xyz"), src);
-        assert_eq!(spans.len(), 1, "{spans:?}");
-        assert_eq!(spans[0].text, src);
     }
 
     #[test]

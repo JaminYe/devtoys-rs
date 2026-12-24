@@ -1,22 +1,14 @@
 use devtoys_api::{DataTypeSpec, DetectedPayload, Detector, RawData, TYPE_TEXT};
+use serde::{Deserialize, Serialize};
 
 pub const TYPE_ESCAPED: &str = "TextWithEscapedCharacters";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Conversion {
     #[default]
     Encode,
     Decode,
-}
-
-impl Conversion {
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "Encode" => Some(Self::Encode),
-            "Decode" => Some(Self::Decode),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

@@ -3,7 +3,12 @@
 //! Inter provides real font weights. System fallbacks cover CJK and other
 //! scripts Inter cannot draw. All colors go through [`Palette`].
 
-use egui::{Color32, CornerRadius, Response, Sense, Stroke, Vec2};
+use egui::epaint::text::VariationCoords;
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Response, Sense, Stroke, Vec2,
+};
+
+use crate::system_fonts::{self, HAN_SCRIPT};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
@@ -76,6 +81,7 @@ pub const RADIUS: u8 = 8;
 pub const RADIUS_SMALL: u8 = 4;
 pub const SIDEBAR_WIDTH: f32 = 256.0;
 
+const INTER_FONT: &[u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
 const INTER_MEDIUM: &str = "inter-medium";
 const INTER_SEMIBOLD: &str = "inter-semibold";
 const INTER_BOLD: &str = "inter-bold";
@@ -196,14 +202,11 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
 }
 
 fn install_fonts(ctx: &egui::Context) {
-    use egui::epaint::text::VariationCoords;
-    use egui::{FontData, FontDefinitions, FontFamily};
     use std::sync::Arc;
 
     let mut fonts = FontDefinitions::default();
-    let inter = include_bytes!("../assets/fonts/InterVariable.ttf");
     let weighted = |weight: f32| {
-        let mut data = FontData::from_static(inter);
+        let mut data = FontData::from_static(INTER_FONT);
         data.tweak.coords = VariationCoords::new([(b"wght", weight)]);
         Arc::new(data)
     };
@@ -250,16 +253,39 @@ fn install_fonts(ctx: &egui::Context) {
         fonts.families.insert(FontFamily::Name(name.into()), family);
     }
 
-    for font in crate::system_fonts::fallbacks() {
+    for font in system_fonts::fallbacks() {
         let mut data = FontData::from_static(&font.bytes);
         data.index = font.index;
-        fonts.font_data.insert(font.name.clone(), Arc::new(data));
-        for family in fonts.families.values_mut() {
-            family.push(font.name.clone());
-        }
+        register_fallback(&mut fonts, font.script, data);
     }
 
     ctx.set_fonts(fonts);
+}
+
+fn register_fallback(fonts: &mut FontDefinitions, script: &str, mut data: FontData) {
+    // Noto Sans SC on Windows defaults to Thin (100), which drops strokes at UI sizes.
+    if script == HAN_SCRIPT {
+        data.tweak.coords = VariationCoords::new([(b"wght", 400.0)]);
+    }
+    let name = format!("fallback-{script}");
+    fonts.font_data.insert(name.clone(), data.into());
+    for family in fonts.families.values_mut() {
+        family.push(name.clone());
+    }
+}
+
+#[test]
+fn han_fallback_uses_regular_variable_weight() {
+    let mut fonts = FontDefinitions::default();
+    let mut sample = FontData::from_static(INTER_FONT);
+    sample.tweak.coords = VariationCoords::new([(b"wght", 100.0)]);
+    register_fallback(&mut fonts, HAN_SCRIPT, sample);
+
+    let name = fonts.families[&FontFamily::Proportional].last().unwrap();
+    assert_eq!(
+        fonts.font_data[name].tweak.coords,
+        VariationCoords::new([(b"wght", 400.0)])
+    );
 }
 
 macro_rules! icons {

@@ -1,4 +1,6 @@
+pub mod highlight;
 mod indent;
+pub mod options;
 #[cfg(feature = "gui")]
 mod slot;
 #[cfg(feature = "gui")]

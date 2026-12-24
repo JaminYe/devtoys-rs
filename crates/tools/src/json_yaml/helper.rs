@@ -1,32 +1,17 @@
-use serde::Serialize;
+use serde::de::{self, DeserializeSeed, VariantAccess};
+use serde::{Deserialize, Serialize};
 use serde_json::ser::{PrettyFormatter, Serializer};
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 
 use crate::indent::Indentation;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Conversion {
     #[default]
     JsonToYaml,
     YamlToJson,
-}
-
-impl Conversion {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "JsonToYaml" => Some(Self::JsonToYaml),
-            "YamlToJson" => Some(Self::YamlToJson),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::JsonToYaml => "JsonToYaml",
-            Self::YamlToJson => "YamlToJson",
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -85,8 +70,8 @@ pub fn looks_like_yaml(text: &str) -> bool {
     if is_json && !is_yaml_doc {
         return false;
     }
-    match serde_yaml::from_str::<YamlValue>(t) {
-        Ok(YamlValue::Mapping(_) | YamlValue::Sequence(_)) => true,
+    match parse_yaml(t) {
+        Ok(JsonValue::Object(_) | JsonValue::Array(_)) => true,
         Ok(_) if is_yaml_doc => true,
         _ => false,
     }
@@ -105,8 +90,102 @@ fn json_to_yaml(input: &str, indent: Indentation) -> Result<String, JsonYamlErro
 }
 
 fn yaml_to_json(input: &str, indent: Indentation) -> Result<String, JsonYamlError> {
-    let value: YamlValue = serde_yaml::from_str(input).map_err(|_| JsonYamlError::InvalidYaml)?;
-    serialize_json(&value, indent)
+    serialize_json(&parse_yaml(input)?, indent)
+}
+
+fn parse_yaml(input: &str) -> Result<JsonValue, JsonYamlError> {
+    YamlAsJson
+        .deserialize(serde_yaml::Deserializer::from_str(input))
+        .map_err(|_| JsonYamlError::InvalidYaml)
+}
+
+// serde_yaml resolves plain integers up to i128/u128, but its Value stops at
+// 64 bits. Receive those scalars directly while retaining YAML duplicate-key
+// checks and local tags, which deserializing into JsonValue would lose.
+#[derive(Clone, Copy)]
+struct YamlAsJson;
+
+impl<'de> DeserializeSeed<'de> for YamlAsJson {
+    type Value = JsonValue;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<JsonValue, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for YamlAsJson {
+    type Value = JsonValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a YAML value")
+    }
+
+    fn visit_none<E>(self) -> Result<JsonValue, E> {
+        Ok(JsonValue::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<JsonValue, E> {
+        Ok(JsonValue::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i128<E>(self, value: i128) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u128<E>(self, value: u128) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<JsonValue, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<JsonValue, A::Error> {
+        let mut values = Vec::new();
+        while let Some(item) = seq.next_element_seed(self)? {
+            values.push(item);
+        }
+        Ok(JsonValue::Array(values))
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<JsonValue, A::Error> {
+        let mut values = serde_json::Map::new();
+        while let Some(key) = map.next_key::<YamlValue>()? {
+            let key = match key {
+                YamlValue::String(s) => s,
+                YamlValue::Bool(b) => b.to_string(),
+                YamlValue::Number(n) if n.is_finite() => n.to_string(),
+                _ => return Err(de::Error::custom("invalid JSON object key")),
+            };
+            if values.insert(key, map.next_value_seed(self)?).is_some() {
+                return Err(de::Error::custom("duplicate key"));
+            }
+        }
+        Ok(JsonValue::Object(values))
+    }
+
+    fn visit_enum<A: de::EnumAccess<'de>>(self, data: A) -> Result<JsonValue, A::Error> {
+        let (tag, variant) = data.variant::<String>()?;
+        let value = variant.newtype_variant_seed(self)?;
+        let key = serde_yaml::value::Tag::new(tag).to_string();
+        Ok(JsonValue::Object([(key, value)].into_iter().collect()))
+    }
 }
 
 struct YamlEmitter {
@@ -443,6 +522,45 @@ mod tests {
                 "indent={indent:?} yaml={yaml}"
             );
         }
+    }
+
+    #[test]
+    fn large_integer_ids_roundtrip_without_changing_type_or_digits() {
+        for id in [
+            "18446744073709551615",
+            "18446744073709551616",
+            "123456789012345678901234567890",
+            "-9223372036854775809",
+        ] {
+            let input = format!(r#"{{"id":{id},"text":"{id}"}}"#);
+            let yaml =
+                convert_json_yaml(&input, Conversion::JsonToYaml, Indentation::TwoSpaces).unwrap();
+            let output = convert_json_yaml(&yaml, Conversion::YamlToJson, Indentation::Minified)
+                .expect(&yaml);
+            assert_eq!(output, input);
+        }
+    }
+
+    #[test]
+    fn yaml_with_nested_large_integers_is_detected_and_converted() {
+        let yaml = "items:\n  - [123456789012345678901234567890, '123456789012345678901234567890']";
+        assert!(looks_like_yaml(yaml));
+        let output =
+            convert_json_yaml(yaml, Conversion::YamlToJson, Indentation::Minified).unwrap();
+        assert_eq!(
+            output,
+            r#"{"items":[[123456789012345678901234567890,"123456789012345678901234567890"]]}"#
+        );
+    }
+
+    #[test]
+    fn yaml_to_json_rejects_duplicate_keys_and_keeps_tagged_values() {
+        let convert = |yaml| convert_json_yaml(yaml, Conversion::YamlToJson, Indentation::Minified);
+        assert_eq!(convert("id: 1\nid: 2"), Err(JsonYamlError::InvalidYaml));
+        assert_eq!(
+            convert("name: !Label abc").unwrap(),
+            r#"{"name":{"!Label":"abc"}}"#
+        );
     }
 
     #[test]

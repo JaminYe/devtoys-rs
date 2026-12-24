@@ -1,6 +1,7 @@
 mod detector;
 mod execute;
 mod helper;
+mod session;
 #[cfg(feature = "gui")]
 mod view;
 

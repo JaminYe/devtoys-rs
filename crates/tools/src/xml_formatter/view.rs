@@ -1,18 +1,26 @@
+use serde::{Deserialize, Serialize};
+
+use crate::options::{PersistedOptions, ToolOptions};
 use crate::slot::ToolView;
 use crate::ui;
 
-use super::{format_xml, Indentation, ID};
+use super::{format_xml, Indentation};
 
 /// Settings JSON `indent`: `two_spaces` | `four_spaces` | `one_tab` | `minified`.
-/// Unknown / missing → TwoSpaces. `new_line_on_attributes` missing → false.
-const DEFAULT_INDENT: Indentation = Indentation::TwoSpaces;
-const DEFAULT_NEW_LINE_ON_ATTRIBUTES: bool = false;
+/// Unknown / missing → TwoSpaces. `new_line_on_attributes` missing → `false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct XmlFormatterOptions {
+    indent: Indentation,
+    new_line_on_attributes: bool,
+}
+
+impl ToolOptions for XmlFormatterOptions {}
 
 pub struct XmlFormatterView {
     input: String,
     output: String,
-    indent: Indentation,
-    new_line_on_attributes: bool,
+    options: PersistedOptions<XmlFormatterOptions>,
     error: Option<String>,
 }
 
@@ -21,8 +29,7 @@ impl XmlFormatterView {
         Self {
             input: String::new(),
             output: String::new(),
-            indent: Indentation::TwoSpaces,
-            new_line_on_attributes: false,
+            options: PersistedOptions::new(),
             error: None,
         }
     }
@@ -33,7 +40,11 @@ impl XmlFormatterView {
             self.output.clear();
             return;
         }
-        match format_xml(&self.input, self.indent, self.new_line_on_attributes) {
+        match format_xml(
+            &self.input,
+            self.options.indent,
+            self.options.new_line_on_attributes,
+        ) {
             Ok(formatted) => {
                 self.error = None;
                 self.output = formatted;
@@ -49,24 +60,11 @@ impl XmlFormatterView {
 impl ToolView for XmlFormatterView {
     fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            for (label, value) in [
-                (ui::t("common.two_spaces"), Indentation::TwoSpaces),
-                (ui::t("common.four_spaces"), Indentation::FourSpaces),
-                (ui::t("common.one_tab"), Indentation::OneTab),
-                (ui::t("common.minified"), Indentation::Minified),
-            ] {
-                if ui::toggle(ui, self.indent == value, label).clicked() {
-                    self.indent = value;
-                    self.reformat();
-                }
-            }
-            if ui
-                .checkbox(
-                    &mut self.new_line_on_attributes,
-                    ui::t("xml.attributes_on_new_lines"),
-                )
-                .changed()
-            {
+            let options_changed = self.options.update(|opts| {
+                Indentation::selector(ui, &mut opts.indent, &Indentation::ALL);
+                ui.checkbox(&mut opts.new_line_on_attributes, "属性换行");
+            });
+            if options_changed {
                 self.reformat();
             }
             ui::copy_button(ui, self.error.is_none().then_some(self.output.as_str()));
@@ -78,7 +76,7 @@ impl ToolView for XmlFormatterView {
             |ui| {
                 input_changed = ui::labeled_code_editor(
                     ui,
-                    ui::t("common.input"),
+                    ui::LABEL_INPUT,
                     "xml-in",
                     &mut self.input,
                     "粘贴 XML",
@@ -89,7 +87,7 @@ impl ToolView for XmlFormatterView {
             |ui| {
                 ui::labeled_code_editor(
                     ui,
-                    ui::t("common.output"),
+                    ui::LABEL_OUTPUT,
                     "xml-out",
                     &mut self.output,
                     "格式化结果",
@@ -108,42 +106,13 @@ impl ToolView for XmlFormatterView {
         self.reformat();
     }
 
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        Some((
-            ID.to_string(),
-            serde_json::json!({
-                "indent": indent_to_settings(self.indent),
-                "new_line_on_attributes": self.new_line_on_attributes,
-            }),
-        ))
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
+        self.options.take_dirty()
     }
 
     fn restore_options(&mut self, value: &serde_json::Value) {
-        self.indent = indent_from_settings(value.get("indent").and_then(|v| v.as_str()));
-        self.new_line_on_attributes = value
-            .get("new_line_on_attributes")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_NEW_LINE_ON_ATTRIBUTES);
+        self.options.restore(value);
         self.reformat();
-    }
-}
-
-fn indent_to_settings(indent: Indentation) -> &'static str {
-    match indent {
-        Indentation::TwoSpaces => "two_spaces",
-        Indentation::FourSpaces => "four_spaces",
-        Indentation::OneTab => "one_tab",
-        Indentation::Minified => "minified",
-    }
-}
-
-fn indent_from_settings(value: Option<&str>) -> Indentation {
-    match value {
-        Some("two_spaces") => Indentation::TwoSpaces,
-        Some("four_spaces") => Indentation::FourSpaces,
-        Some("one_tab") => Indentation::OneTab,
-        Some("minified") => Indentation::Minified,
-        _ => DEFAULT_INDENT,
     }
 }
 
@@ -153,41 +122,46 @@ mod tests {
     use crate::slot::ToolView;
 
     #[test]
-    fn persistable_options_are_indent_and_attr_wrap_only() {
-        let mut view = XmlFormatterView::new();
-        view.indent = Indentation::FourSpaces;
-        view.new_line_on_attributes = true;
-        view.input = r#"<root a="1"/>"#.into();
-        view.output = "<root/>".into();
-        let (id, value) = view.persistable_options().unwrap();
-        assert_eq!(id, ID);
-        assert_eq!(value["indent"], "four_spaces");
-        assert_eq!(value["new_line_on_attributes"], true);
-        assert!(value.get("input").is_none());
-        assert!(!value.to_string().contains("<root"));
-    }
-
-    #[test]
-    fn restore_attr_wrap_then_formats() {
+    fn restore_legacy_options_then_formats() {
         let mut view = XmlFormatterView::new();
         view.restore_options(&serde_json::json!({
             "indent": "two_spaces",
             "new_line_on_attributes": true
         }));
-        assert!(view.new_line_on_attributes);
+        assert!(view.take_dirty_options().is_none());
+        assert!(view.options.new_line_on_attributes);
         view.on_data_received(r#"<root a="1" b="2"/>"#);
+        assert_eq!(view.output, "<root\n  a=\"1\"\n  b=\"2\"/>");
+
+        // Single illegal indent falls back while preserving valid new_line_on_attributes
+        view.restore_options(&serde_json::json!({
+            "indent": "eight_spaces",
+            "new_line_on_attributes": true
+        }));
+        assert_eq!(view.options.indent, Indentation::TwoSpaces);
+        assert!(view.options.new_line_on_attributes);
         assert_eq!(view.output, "<root\n  a=\"1\"\n  b=\"2\"/>");
     }
 
     #[test]
-    fn missing_and_illegal_indent_use_defaults() {
+    fn dirty_options_emit_indent_and_attr_wrap_only() {
         let mut view = XmlFormatterView::new();
-        view.indent = Indentation::Minified;
-        view.new_line_on_attributes = true;
-        view.restore_options(&serde_json::json!({ "indent": "eight_spaces" }));
-        assert_eq!(view.indent, Indentation::TwoSpaces);
-        assert!(!view.new_line_on_attributes);
-        view.on_data_received("<root><a>1</a></root>");
-        assert_eq!(view.output, "<root>\n  <a>1</a>\n</root>");
+        assert!(view.take_dirty_options().is_none());
+        view.input = r#"<root a="1"/>"#.into();
+        view.output = "<root/>".into();
+        assert!(view.options.update(|opts| {
+            opts.indent = Indentation::FourSpaces;
+            opts.new_line_on_attributes = true;
+        }));
+        let value = view.take_dirty_options().expect("dirty options exported");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "indent": "four_spaces",
+                "new_line_on_attributes": true,
+            })
+        );
+        assert!(!value.to_string().contains("<root"));
+        assert!(view.take_dirty_options().is_none());
     }
 }

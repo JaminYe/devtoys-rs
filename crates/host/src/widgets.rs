@@ -13,6 +13,9 @@ pub fn nav_row(
     let height = 32.0;
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         if active || hovered {
@@ -283,5 +286,28 @@ pub fn setting_row<R>(
             add_controls(ui)
         })
         .inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focused_nav_row_exposes_the_current_tool_name() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let palette = Palette::light();
+        for label in ["JSON > 表格", "Cron 解析器"] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                nav_row(ui, &palette, Icon::ChevronRight, label, false, 12.0).request_focus();
+            });
+            output.textures_delta.clear();
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let (_, focused) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+            assert_eq!(focused.label(), Some(label));
+            assert_eq!(focused.role(), egui::accesskit::Role::Button);
+            assert!(focused.supports_action(egui::accesskit::Action::Click));
+        }
     }
 }

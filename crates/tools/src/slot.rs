@@ -23,12 +23,12 @@ pub trait ToolView {
         let _ = (bytes, mime);
     }
 
-    /// Non-sensitive options to persist. `None` means this tool has nothing to save.
+    /// Dirty-only non-sensitive options export.
     ///
-    /// Host writes the `Value` to `AppSettings.tool_options[id]`. Override in 22/23
-    /// to opt in; do not change [`Self::on_data_received`] / [`Self::on_detected_data`]
-    /// / [`Self::on_image_received`] signatures.
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
+    /// Returning `None` on clean frames avoids rebuilding JSON; returning `Some(value)`
+    /// consumes the dirty flag and asks the host to save `value` under this session's
+    /// tool id. Stateless tools keep the default `None`.
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
         None
     }
 

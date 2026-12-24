@@ -1,3 +1,4 @@
+use crate::options::PersistedOptions;
 use crate::slot::ToolView;
 use crate::ui;
 
@@ -5,18 +6,16 @@ use super::helper::{
     evaluate_gui_pattern, match_table_rows, substitute, MatchRowKind, RegexMatch, RegexOptions,
     CHEAT_SHEET, ENGINE_NOTE,
 };
-use super::ID;
 
 /// Settings JSON booleans: `all_matches` | `ignore_case` | `ignore_whitespace` | `singleline` | `multiline`.
-/// Unknown / missing → all_matches=true, others false. Pattern/sample/replacement are not persisted.
-
+/// Unknown / missing → `all_matches=true`, others `false`. Pattern/sample/replacement are not persisted.
 pub struct RegexTesterView {
     pattern: String,
     sample: String,
     replacement: String,
     matches: Vec<RegexMatch>,
     replaced: String,
-    options: RegexOptions,
+    options: PersistedOptions<RegexOptions>,
     error: Option<String>,
 }
 
@@ -28,7 +27,7 @@ impl RegexTesterView {
             replacement: String::new(),
             matches: Vec::new(),
             replaced: String::new(),
-            options: RegexOptions::default(),
+            options: PersistedOptions::new(),
             error: None,
         }
     }
@@ -42,24 +41,19 @@ impl RegexTesterView {
             }
             Ok(Some(matches)) => {
                 self.matches = matches;
-                if self.replacement.is_empty() {
-                    self.error = None;
-                    self.replaced.clear();
-                } else {
-                    match substitute(
-                        &self.pattern,
-                        &self.sample,
-                        &self.replacement,
-                        &self.options,
-                    ) {
-                        Ok(replaced) => {
-                            self.error = None;
-                            self.replaced = replaced;
-                        }
-                        Err(err) => {
-                            self.error = Some(err.to_string());
-                            self.replaced.clear();
-                        }
+                match substitute(
+                    &self.pattern,
+                    &self.sample,
+                    &self.replacement,
+                    &self.options,
+                ) {
+                    Ok(replaced) => {
+                        self.error = None;
+                        self.replaced = replaced;
+                    }
+                    Err(err) => {
+                        self.error = Some(err.to_string());
+                        self.replaced.clear();
                     }
                 }
             }
@@ -115,22 +109,13 @@ fn draw_match_table(ui: &mut egui::Ui, matches: &[RegexMatch]) {
 impl ToolView for RegexTesterView {
     fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            let mut rematch = false;
-            rematch |= ui
-                .checkbox(&mut self.options.all_matches, "全部匹配")
-                .changed();
-            rematch |= ui
-                .checkbox(&mut self.options.ignore_case, ui::t("regex.ignore_case"))
-                .changed();
-            rematch |= ui
-                .checkbox(&mut self.options.ignore_whitespace, "忽略空白")
-                .changed();
-            rematch |= ui
-                .checkbox(&mut self.options.singleline, ui::t("regex.singleline"))
-                .changed();
-            rematch |= ui
-                .checkbox(&mut self.options.multiline, ui::t("regex.multiline"))
-                .changed();
+            let rematch = self.options.update(|opts| {
+                ui.checkbox(&mut opts.all_matches, "全部匹配");
+                ui.checkbox(&mut opts.ignore_case, "忽略大小写");
+                ui.checkbox(&mut opts.ignore_whitespace, "忽略空白");
+                ui.checkbox(&mut opts.singleline, "单行模式");
+                ui.checkbox(&mut opts.multiline, "多行模式");
+            });
             if rematch {
                 self.rematch();
             }
@@ -144,8 +129,8 @@ impl ToolView for RegexTesterView {
             ui.set_min_height(total.y);
             ui.allocate_ui(egui::vec2(w, total.y), |ui| {
                 ui.vertical(|ui| {
-                    ui.label(ui::t("regex.pattern"));
-                    if ui::singleline(ui, "re-pat", &mut self.pattern, ui::t("regex.pattern")) {
+                    ui.label("正则表达式");
+                    if ui::singleline(ui, "re-pat", &mut self.pattern, "正则表达式") {
                         self.rematch();
                     }
                     let replacement_reserve = 52.0;
@@ -153,16 +138,16 @@ impl ToolView for RegexTesterView {
                     ui.allocate_ui(egui::vec2(ui.available_width(), sample_h), |ui| {
                         if ui::labeled_code(
                             ui,
-                            ui::t("regex.sample"),
+                            "测试文本",
                             "re-sample",
                             &mut self.sample,
-                            ui::t("regex.sample"),
+                            "测试文本",
                             true,
                         ) {
                             self.rematch();
                         }
                     });
-                    ui.label(ui::t("regex.substitution"));
+                    ui.label("替换式");
                     if ui::singleline(ui, "re-repl", &mut self.replacement, r"$0 $1 ${name} \n \t")
                     {
                         self.rematch();
@@ -178,14 +163,14 @@ impl ToolView for RegexTesterView {
                     let result_h = (rest - table_h).max(80.0);
                     ui.allocate_ui(egui::vec2(ui.available_width(), table_h), |ui| {
                         ui.vertical(|ui| {
-                            ui.label(ui::t("regex.matches"));
+                            ui.label("匹配项");
                             draw_match_table(ui, &self.matches);
                         });
                     });
                     ui.allocate_ui(egui::vec2(ui.available_width(), result_h), |ui| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(ui::t("common.output"));
+                                ui.label(ui::LABEL_OUTPUT);
                                 ui::copy_button(
                                     ui,
                                     self.error.is_none().then_some(self.replaced.as_str()),
@@ -195,7 +180,7 @@ impl ToolView for RegexTesterView {
                                 ui,
                                 "re-replaced",
                                 &mut self.replaced,
-                                ui::t("common.output"),
+                                ui::LABEL_OUTPUT,
                                 false,
                             );
                         });
@@ -216,31 +201,14 @@ impl ToolView for RegexTesterView {
         self.rematch();
     }
 
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        Some((
-            ID.to_string(),
-            serde_json::json!({
-                "all_matches": self.options.all_matches,
-                "ignore_case": self.options.ignore_case,
-                "ignore_whitespace": self.options.ignore_whitespace,
-                "singleline": self.options.singleline,
-                "multiline": self.options.multiline,
-            }),
-        ))
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
+        self.options.take_dirty()
     }
 
     fn restore_options(&mut self, value: &serde_json::Value) {
-        self.options.all_matches = bool_or(value, "all_matches", true);
-        self.options.ignore_case = bool_or(value, "ignore_case", false);
-        self.options.ignore_whitespace = bool_or(value, "ignore_whitespace", false);
-        self.options.singleline = bool_or(value, "singleline", false);
-        self.options.multiline = bool_or(value, "multiline", false);
+        self.options.restore(value);
         self.rematch();
     }
-}
-
-fn bool_or(value: &serde_json::Value, key: &str, default: bool) -> bool {
-    value.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
 #[cfg(test)]
@@ -249,29 +217,34 @@ mod tests {
     use crate::slot::ToolView;
 
     #[test]
-    fn persistable_options_are_flags_only() {
+    fn dirty_options_emit_flags_only() {
         let mut view = RegexTesterView::new();
-        view.options.ignore_case = true;
-        view.options.all_matches = false;
-        view.options.ignore_whitespace = true;
+        assert!(view.take_dirty_options().is_none());
         view.pattern = "a+".into();
         view.sample = "aaa".into();
         view.replacement = "$0".into();
         view.replaced = "secret-re".into();
-        let (id, value) = view.persistable_options().unwrap();
-        assert_eq!(id, ID);
-        assert_eq!(value["all_matches"], false);
-        assert_eq!(value["ignore_case"], true);
-        assert_eq!(value["ignore_whitespace"], true);
-        assert_eq!(value["singleline"], false);
-        assert_eq!(value["multiline"], false);
-        assert!(value.get("pattern").is_none());
-        assert!(value.get("sample").is_none());
-        assert!(value.get("replacement").is_none());
+        assert!(view.options.update(|opts| {
+            opts.ignore_case = true;
+            opts.all_matches = false;
+            opts.ignore_whitespace = true;
+        }));
+        let value = view.take_dirty_options().expect("dirty options exported");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "all_matches": false,
+                "ignore_case": true,
+                "ignore_whitespace": true,
+                "singleline": false,
+                "multiline": false,
+            })
+        );
         let dumped = value.to_string();
         assert!(!dumped.contains("a+"));
         assert!(!dumped.contains("secret-re"));
         assert!(!dumped.contains("$0"));
+        assert!(view.take_dirty_options().is_none());
     }
 
     #[test]
@@ -281,6 +254,7 @@ mod tests {
             "all_matches": false,
             "ignore_case": true
         }));
+        assert!(view.take_dirty_options().is_none());
         assert!(!view.options.all_matches);
         assert!(view.options.ignore_case);
         view.pattern = "a".into();
@@ -291,7 +265,28 @@ mod tests {
         assert_eq!(view.matches[0].start, 0);
         assert_eq!(view.matches[0].end, 1);
         assert_eq!(view.matches[0].value, "a");
-        assert!(view.replaced.is_empty());
+        assert_eq!(view.replaced, "A");
+    }
+
+    #[test]
+    fn empty_replacement_removes_all_or_first_match_and_preserves_spaces() {
+        let mut view = RegexTesterView::new();
+        view.pattern = r"\d+".into();
+        view.on_data_received("中12 A34");
+        assert_eq!(view.matches.len(), 2);
+        assert_eq!(view.replaced, "中 A");
+
+        view.restore_options(&serde_json::json!({"all_matches": false}));
+        assert_eq!(view.matches.len(), 1);
+        assert_eq!(view.replaced, "中 A34");
+
+        view.replacement = " ".into();
+        view.rematch();
+        assert_eq!(view.replaced, "中  A34");
+        view.replacement.clear();
+        view.rematch();
+        assert_eq!(view.replaced, "中 A34");
+        assert!(view.error.is_none());
     }
 
     #[test]
@@ -300,6 +295,7 @@ mod tests {
         view.restore_options(&serde_json::json!({
             "ignore_whitespace": true
         }));
+        assert!(view.take_dirty_options().is_none());
         assert!(view.options.ignore_whitespace);
         assert!(view.options.all_matches);
         view.pattern = "a b".into();
@@ -311,12 +307,22 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_use_documented_defaults() {
+    fn missing_and_invalid_fields_use_documented_defaults() {
         let mut view = RegexTesterView::new();
-        view.options.all_matches = false;
-        view.options.ignore_case = true;
-        view.options.multiline = true;
+        view.restore_options(&serde_json::json!({
+            "all_matches": "not-a-bool",
+            "ignore_case": true,
+            "multiline": 1
+        }));
+        assert!(view.take_dirty_options().is_none());
+        assert!(view.options.all_matches);
+        assert!(view.options.ignore_case);
+        assert!(!view.options.ignore_whitespace);
+        assert!(!view.options.singleline);
+        assert!(!view.options.multiline);
+
         view.restore_options(&serde_json::json!({}));
+        assert!(view.take_dirty_options().is_none());
         assert!(view.options.all_matches);
         assert!(!view.options.ignore_case);
         assert!(!view.options.ignore_whitespace);
@@ -343,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn no_match_clears_stale_table_rows() {
+    fn no_match_keeps_original_text_until_pattern_is_invalid_or_empty() {
         let mut view = RegexTesterView::new();
         view.pattern = r"(\w+)@(\w+)".into();
         view.sample = "a@b".into();
@@ -353,22 +359,20 @@ mod tests {
         view.rematch();
         assert!(view.error.is_none());
         assert!(view.matches.is_empty());
-        assert!(view.replaced.is_empty());
-    }
+        assert_eq!(view.replaced, "a@b");
 
-    #[test]
-    fn test_regex_i18n_keys() {
-        let keys = [
-            ("regex.pattern", "正则表达式"),
-            ("regex.sample", "测试文本"),
-            ("regex.substitution", "替换式"),
-            ("regex.ignore_case", "忽略大小写"),
-            ("regex.multiline", "多行模式"),
-            ("regex.singleline", "单行模式"),
-            ("regex.matches", "匹配项"),
-        ];
-        for (key, zh) in keys {
-            assert_eq!(devtoys_api::t(key), zh);
-        }
+        view.pattern = "(".into();
+        view.rematch();
+        assert!(view.error.is_some());
+        assert!(view.replaced.is_empty());
+
+        view.pattern = "@".into();
+        view.rematch();
+        assert_eq!(view.replaced, "ab");
+        view.pattern.clear();
+        view.rematch();
+        assert!(view.error.is_none());
+        assert!(view.matches.is_empty());
+        assert!(view.replaced.is_empty());
     }
 }

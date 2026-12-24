@@ -1,4 +1,5 @@
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use serde::{Deserialize, Serialize};
 
 /// RFC 3986 §2.3 Unreserved Characters:
 /// unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"
@@ -9,21 +10,12 @@ const RFC3986_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Conversion {
     #[default]
     Encode,
     Decode,
-}
-
-impl Conversion {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "Encode" => Some(Self::Encode),
-            "Decode" => Some(Self::Decode),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

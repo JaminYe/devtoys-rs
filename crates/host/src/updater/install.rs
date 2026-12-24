@@ -3,10 +3,10 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
 
 use super::download::compute_sha256;
+use super::runtime::UpdaterRuntime;
 
 pub const INNO_APP_ID: &str = "{9E3C1D42-58A7-4B61-B0AE-F3621C79A5D8}";
 
@@ -17,7 +17,13 @@ pub enum InstallType {
 }
 
 /// Detects whether current running binary belongs to an installed instance.
+/// Cached for the lifetime of the process so repeated queries never re-spawn `reg.exe`.
 pub fn detect_install_type() -> InstallType {
+    static CACHED: OnceLock<InstallType> = OnceLock::new();
+    CACHED.get_or_init(probe_install_type).clone()
+}
+
+fn probe_install_type() -> InstallType {
     if cfg!(debug_assertions) {
         return InstallType::PortableOrDev;
     }
@@ -38,7 +44,8 @@ pub fn detect_install_type() -> InstallType {
         ];
 
         for key in &reg_keys {
-            if let Ok(dir) = query_install_dir(key) {
+            if let Some(dir) = super::runtime::query_registry_sz(key, "InstallLocation") {
+                let dir = PathBuf::from(dir);
                 if is_subpath_of(&current_exe, &dir) {
                     return InstallType::Installed { install_dir: dir };
                 }
@@ -52,29 +59,6 @@ pub fn detect_install_type() -> InstallType {
     {
         InstallType::PortableOrDev
     }
-}
-
-#[cfg(windows)]
-fn query_install_dir(key: &str) -> Result<PathBuf, ()> {
-    let output = super::output_no_window("reg", ["query", key, "/v", "InstallLocation"]);
-
-    if let Ok(out) = output {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            for line in stdout.lines() {
-                if line.contains("InstallLocation") {
-                    let parts: Vec<&str> = line.split("REG_SZ").collect();
-                    if parts.len() >= 2 {
-                        let path = parts[1].trim();
-                        if !path.is_empty() {
-                            return Ok(PathBuf::from(path));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Err(())
 }
 
 pub fn is_subpath_of(child: &Path, parent: &Path) -> bool {
@@ -108,9 +92,8 @@ pub fn verify_installer_before_execution(
 
 static HANDSHAKE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-pub fn create_handshake_file() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("devtoys-updates");
-    let _ = fs::create_dir_all(&dir);
+fn create_handshake_file(dir: &Path) -> Result<PathBuf, String> {
+    let _ = fs::create_dir_all(dir);
     let counter = HANDSHAKE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("handshake-{}-{}.txt", std::process::id(), counter));
     let mut file = File::create(&path).map_err(|e| format!("创建握手文件失败：{e}"))?;
@@ -119,9 +102,11 @@ pub fn create_handshake_file() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub fn wait_for_handshake(handshake_file: &Path, timeout: Duration) -> Result<(), String> {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
+fn wait_for_handshake(runtime: &dyn UpdaterRuntime, handshake_file: &Path) -> Result<(), String> {
+    let start = runtime.now();
+    let timeout = runtime.handshake_timeout();
+    let poll_interval = runtime.handshake_poll_interval();
+    loop {
         if let Ok(content) = fs::read_to_string(handshake_file) {
             if content.contains("READY") {
                 return Ok(());
@@ -129,208 +114,198 @@ pub fn wait_for_handshake(handshake_file: &Path, timeout: Duration) -> Result<()
                 return Err("安装程序握手返回中止信号".into());
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Err("等待安装程序就绪握手超时".into())
-}
-
-pub trait InstallerRunner: Send + Sync {
-    fn launch_installer(
-        &self,
-        installer_path: &Path,
-        install_dir: &Path,
-        handshake_file: &Path,
-        caller_pid: u32,
-    ) -> Result<(), String>;
-
-    fn save_settings(&self) -> Result<(), String>;
-
-    fn exit_app(&self);
-}
-
-pub struct ProductionInstallerRunner<F: Fn() -> Result<(), String> + Send + Sync> {
-    pub save_fn: F,
-}
-
-impl<F: Fn() -> Result<(), String> + Send + Sync> InstallerRunner for ProductionInstallerRunner<F> {
-    fn launch_installer(
-        &self,
-        installer_path: &Path,
-        install_dir: &Path,
-        handshake_file: &Path,
-        caller_pid: u32,
-    ) -> Result<(), String> {
-        let mut cmd = Command::new(installer_path);
-        cmd.args([
-            "/SP-",
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            &format!("/DIR={}", install_dir.display()),
-            "/UPDATE_MODE=1",
-            &format!("/CALLER_PID={caller_pid}"),
-            &format!("/HANDSHAKE_FILE={}", handshake_file.display()),
-        ]);
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(super::CREATE_NO_WINDOW);
+        let elapsed = runtime.now().saturating_duration_since(start);
+        if elapsed >= timeout {
+            return Err("等待安装程序就绪握手超时".into());
         }
-
-        cmd.spawn().map_err(|e| format!("启动安装程序失败：{e}"))?;
-        Ok(())
-    }
-
-    fn save_settings(&self) -> Result<(), String> {
-        (self.save_fn)()
-    }
-
-    fn exit_app(&self) {
-        std::process::exit(0);
+        let remaining = timeout.saturating_sub(elapsed);
+        runtime.sleep(poll_interval.min(remaining));
     }
 }
 
-pub fn execute_update_pipeline<R: InstallerRunner>(
-    runner: &R,
+pub(super) fn execute_update_pipeline(
+    runtime: &dyn UpdaterRuntime,
     installer_path: &Path,
     expected_sha256: &str,
     install_dir: &Path,
+    save_settings: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     // 1. Re-verify SHA-256
     verify_installer_before_execution(installer_path, expected_sha256)?;
 
     // 2. Prepare handshake file
-    let handshake_path = create_handshake_file()?;
+    let handshake_path = create_handshake_file(&runtime.handshake_dir())?;
 
     // 3. Launch installer process
     let pid = std::process::id();
-    runner.launch_installer(installer_path, install_dir, &handshake_path, pid)?;
+    if let Err(e) = runtime.launch_installer(installer_path, install_dir, &handshake_path, pid) {
+        let _ = runtime.remove_file(&handshake_path);
+        return Err(e);
+    }
 
-    // 4. Wait for installer ready handshake (timeout 15s)
-    if let Err(e) = wait_for_handshake(&handshake_path, Duration::from_secs(15)) {
-        let _ = fs::remove_file(&handshake_path);
+    // 4. Wait for installer ready handshake
+    if let Err(e) = wait_for_handshake(runtime, &handshake_path) {
+        let _ = runtime.remove_file(&handshake_path);
         return Err(format!("安装程序就绪确认失败：{e}"));
     }
 
     // 5. Save settings before exit
-    if let Err(e) = runner.save_settings() {
+    if let Err(e) = save_settings() {
         let _ = fs::write(&handshake_path, "ABORT\n");
-        let _ = fs::remove_file(&handshake_path);
+        let _ = runtime.remove_file(&handshake_path);
         return Err(format!("保存设置失败，已中止安装以防数据丢失：{e}"));
     }
 
     // 6. Graceful exit
-    let _ = fs::remove_file(&handshake_path);
-    runner.exit_app();
+    let _ = runtime.remove_file(&handshake_path);
+    runtime.exit_app();
 
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::runtime::test_support::TestRuntime;
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
-    struct MockInstallerRunner {
-        launch_result: Result<(), String>,
-        handshake_simulate: Option<&'static str>,
-        save_result: Result<(), String>,
-        exited: Arc<AtomicBool>,
-        saved: Arc<AtomicBool>,
-    }
-
-    impl InstallerRunner for MockInstallerRunner {
-        fn launch_installer(
-            &self,
-            _installer_path: &Path,
-            _install_dir: &Path,
-            handshake_file: &Path,
-            _caller_pid: u32,
-        ) -> Result<(), String> {
-            if let Some(msg) = self.handshake_simulate {
-                let _ = fs::write(handshake_file, format!("{msg}\n"));
-            }
-            self.launch_result.clone()
-        }
-
-        fn save_settings(&self) -> Result<(), String> {
-            self.saved.store(true, Ordering::Relaxed);
-            self.save_result.clone()
-        }
-
-        fn exit_app(&self) {
-            self.exited.store(true, Ordering::Relaxed);
-        }
-    }
+    use std::sync::{Arc, Mutex};
 
     #[test]
-    fn pre_install_verification_detects_tampered_file() {
+    fn pipeline_tampered_installer_is_rejected_and_removed_before_launch() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("installer.exe");
-        fs::write(&file, b"valid-data").unwrap();
+        let installer = dir.path().join("setup.exe");
+        fs::write(&installer, b"valid-data").unwrap();
+        let expected = compute_sha256(&installer).unwrap();
 
-        let expected = compute_sha256(&file).unwrap();
-        assert!(verify_installer_before_execution(&file, &expected).is_ok());
+        // Tamper before installation starts
+        fs::write(&installer, b"tampered-data").unwrap();
 
-        // Tamper with file
-        fs::write(&file, b"tampered-data").unwrap();
-        let err = verify_installer_before_execution(&file, &expected).unwrap_err();
+        let runtime = TestRuntime::in_dir(dir.path());
+        let saved = Arc::new(AtomicBool::new(false));
+        let saved_flag = saved.clone();
+
+        let err = execute_update_pipeline(&runtime, &installer, &expected, dir.path(), move || {
+            saved_flag.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap_err();
+
         assert!(err.contains("摘要校验失败"));
-        assert!(!file.exists(), "Tampered file must be removed");
+        assert!(!installer.exists(), "Tampered file must be removed");
+        assert!(runtime.launched_handshakes().is_empty());
+        assert!(!saved.load(Ordering::Relaxed));
+        assert!(!runtime.exited());
     }
 
     #[test]
-    fn pipeline_successful_handshake_saves_and_exits() {
+    fn pipeline_delayed_ready_handshake_saves_cleans_handshake_and_exits() {
         let dir = tempfile::tempdir().unwrap();
         let installer = dir.path().join("setup.exe");
         fs::write(&installer, b"setup-bytes").unwrap();
         let hash = compute_sha256(&installer).unwrap();
 
-        let exited = Arc::new(AtomicBool::new(false));
+        let active_handshake: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let hs_for_launch = active_handshake.clone();
+        let hs_for_sleep = active_handshake.clone();
+
+        let runtime = TestRuntime::in_dir(dir.path())
+            .with_launch_handler(move |_, _, handshake_file, _| {
+                *hs_for_launch.lock().unwrap() = Some(handshake_file.to_path_buf());
+                Ok(())
+            })
+            .with_on_sleep(move |call_idx, _| {
+                if call_idx == 2 {
+                    if let Some(path) = hs_for_sleep.lock().unwrap().as_ref() {
+                        let _ = fs::write(path, "READY\n");
+                    }
+                }
+            });
+
         let saved = Arc::new(AtomicBool::new(false));
+        let saved_flag = saved.clone();
 
-        let runner = MockInstallerRunner {
-            launch_result: Ok(()),
-            handshake_simulate: Some("READY"),
-            save_result: Ok(()),
-            exited: exited.clone(),
-            saved: saved.clone(),
-        };
+        let res = execute_update_pipeline(&runtime, &installer, &hash, dir.path(), move || {
+            saved_flag.store(true, Ordering::Relaxed);
+            Ok(())
+        });
 
-        let res = execute_update_pipeline(&runner, &installer, &hash, dir.path());
         assert!(res.is_ok());
+        assert_eq!(runtime.sleep_calls(), 2);
         assert!(saved.load(Ordering::Relaxed));
-        assert!(exited.load(Ordering::Relaxed));
+        assert!(runtime.exited());
+
+        let handshakes = runtime.launched_handshakes();
+        assert_eq!(handshakes.len(), 1);
+        assert!(
+            !handshakes[0].exists(),
+            "Handshake file must be cleaned up after success"
+        );
     }
 
     #[test]
-    fn pipeline_handshake_timeout_does_not_exit() {
+    fn pipeline_handshake_timeout_cleans_handshake_and_returns_readable_error() {
         let dir = tempfile::tempdir().unwrap();
         let installer = dir.path().join("setup.exe");
         fs::write(&installer, b"setup-bytes").unwrap();
-        let _hash = compute_sha256(&installer).unwrap();
+        let hash = compute_sha256(&installer).unwrap();
 
-        let exited = Arc::new(AtomicBool::new(false));
+        // Uses default 15s timeout / 100ms poll interval on deterministic virtual clock (0ms real wait)
+        let runtime = TestRuntime::in_dir(dir.path());
         let saved = Arc::new(AtomicBool::new(false));
+        let saved_flag = saved.clone();
 
-        let _runner = MockInstallerRunner {
-            launch_result: Ok(()),
-            handshake_simulate: None, // No READY written -> timeout
-            save_result: Ok(()),
-            exited: exited.clone(),
-            saved: saved.clone(),
-        };
+        let err = execute_update_pipeline(&runtime, &installer, &hash, dir.path(), move || {
+            saved_flag.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap_err();
 
-        let _start = Instant::now();
-        // Use short wait helper directly to verify timeout logic
-        let handshake_file = dir.path().join("handshake.txt");
-        fs::write(&handshake_file, "INIT\n").unwrap();
-        let err = wait_for_handshake(&handshake_file, Duration::from_millis(200)).unwrap_err();
-        assert!(err.contains("超时"));
-        assert!(!exited.load(Ordering::Relaxed));
+        assert!(
+            err.contains("安装程序就绪确认失败"),
+            "Expected wrapped user-facing error, got: {err}"
+        );
+        assert!(err.contains("超时"), "Expected timeout reason, got: {err}");
+        assert_eq!(runtime.sleep_calls(), 150);
         assert!(!saved.load(Ordering::Relaxed));
+        assert!(!runtime.exited());
+
+        let handshakes = runtime.launched_handshakes();
+        assert_eq!(handshakes.len(), 1);
+        assert!(
+            !handshakes[0].exists(),
+            "Handshake file must be removed after timeout"
+        );
+    }
+
+    #[test]
+    fn pipeline_handshake_abort_cleans_handshake_and_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = dir.path().join("setup.exe");
+        fs::write(&installer, b"setup-bytes").unwrap();
+        let hash = compute_sha256(&installer).unwrap();
+
+        let runtime =
+            TestRuntime::in_dir(dir.path()).with_launch_handler(|_, _, handshake_file, _| {
+                fs::write(handshake_file, "ABORT\n").unwrap();
+                Ok(())
+            });
+        let saved = Arc::new(AtomicBool::new(false));
+        let saved_flag = saved.clone();
+
+        let err = execute_update_pipeline(&runtime, &installer, &hash, dir.path(), move || {
+            saved_flag.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert!(err.contains("安装程序就绪确认失败"));
+        assert!(err.contains("中止信号"));
+        assert!(!saved.load(Ordering::Relaxed));
+        assert!(!runtime.exited());
+
+        let handshakes = runtime.launched_handshakes();
+        assert_eq!(handshakes.len(), 1);
+        assert!(!handshakes[0].exists());
     }
 
     #[test]
@@ -340,47 +315,58 @@ mod tests {
         fs::write(&installer, b"setup-bytes").unwrap();
         let hash = compute_sha256(&installer).unwrap();
 
-        let exited = Arc::new(AtomicBool::new(false));
+        let runtime =
+            TestRuntime::in_dir(dir.path()).with_launch_handler(|_, _, handshake_file, _| {
+                fs::write(handshake_file, "READY\n").unwrap();
+                Ok(())
+            });
         let saved = Arc::new(AtomicBool::new(false));
+        let saved_flag = saved.clone();
 
-        let runner = MockInstallerRunner {
-            launch_result: Ok(()),
-            handshake_simulate: Some("READY"),
-            save_result: Err("磁盘空间不足".into()),
-            exited: exited.clone(),
-            saved: saved.clone(),
-        };
+        let err = execute_update_pipeline(&runtime, &installer, &hash, dir.path(), move || {
+            saved_flag.store(true, Ordering::Relaxed);
+            Err("磁盘空间不足".into())
+        })
+        .unwrap_err();
 
-        let err = execute_update_pipeline(&runner, &installer, &hash, dir.path()).unwrap_err();
         assert!(err.contains("保存设置失败"));
         assert!(saved.load(Ordering::Relaxed));
         assert!(
-            !exited.load(Ordering::Relaxed),
-            "App must NOT exit on save error"
+            !runtime.exited(),
+            "App must NOT exit on settings save error"
         );
+        let handshakes = runtime.launched_handshakes();
+        assert_eq!(handshakes.len(), 1);
+        assert!(!handshakes[0].exists());
     }
 
     #[test]
-    fn pipeline_launch_failure_aborts_without_save_or_exit() {
+    fn pipeline_launch_failure_cleans_handshake_without_save_or_exit() {
         let dir = tempfile::tempdir().unwrap();
         let installer = dir.path().join("setup.exe");
         fs::write(&installer, b"setup-bytes").unwrap();
         let hash = compute_sha256(&installer).unwrap();
 
-        let exited = Arc::new(AtomicBool::new(false));
+        let runtime = TestRuntime::in_dir(dir.path())
+            .with_launch_handler(|_, _, _, _| Err("拒绝访问 (UAC 取消)".into()));
         let saved = Arc::new(AtomicBool::new(false));
+        let saved_flag = saved.clone();
 
-        let runner = MockInstallerRunner {
-            launch_result: Err("拒绝访问 (UAC 取消)".into()),
-            handshake_simulate: None,
-            save_result: Ok(()),
-            exited: exited.clone(),
-            saved: saved.clone(),
-        };
+        let err = execute_update_pipeline(&runtime, &installer, &hash, dir.path(), move || {
+            saved_flag.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap_err();
 
-        let err = execute_update_pipeline(&runner, &installer, &hash, dir.path()).unwrap_err();
         assert!(err.contains("拒绝访问"));
         assert!(!saved.load(Ordering::Relaxed));
-        assert!(!exited.load(Ordering::Relaxed));
+        assert!(!runtime.exited());
+
+        let handshakes = runtime.launched_handshakes();
+        assert_eq!(handshakes.len(), 1);
+        assert!(
+            !handshakes[0].exists(),
+            "Handshake file must be cleaned up if installer launch fails"
+        );
     }
 }

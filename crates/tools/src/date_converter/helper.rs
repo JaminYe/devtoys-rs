@@ -2,6 +2,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::OffsetComponents;
+use serde::{Deserialize, Serialize};
 
 pub const UNIX_EPOCH_TICKS: i128 = 621_355_968_000_000_000;
 /// .NET `DateTime.MaxValue.Ticks` (9999-12-31 23:59:59.9999999).
@@ -10,31 +11,13 @@ const NANOS_PER_TICK: i128 = 100;
 const NANOS_PER_MILLISECOND: i128 = 1_000_000;
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TimestampFormat {
     Ticks,
     #[default]
     Seconds,
     Milliseconds,
-}
-
-impl TimestampFormat {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "Ticks" => Some(Self::Ticks),
-            "Seconds" => Some(Self::Seconds),
-            "Milliseconds" => Some(Self::Milliseconds),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ticks => "Ticks",
-            Self::Seconds => "Seconds",
-            Self::Milliseconds => "Milliseconds",
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

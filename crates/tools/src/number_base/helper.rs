@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NumberBase {
     #[default]
@@ -8,16 +10,6 @@ pub enum NumberBase {
 }
 
 impl NumberBase {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "Decimal" => Some(Self::Decimal),
-            "Octal" => Some(Self::Octal),
-            "Hexadecimal" => Some(Self::Hexadecimal),
-            "Binary" => Some(Self::Binary),
-            _ => None,
-        }
-    }
-
     pub fn radix(self) -> u32 {
         match self {
             Self::Decimal => 10,
@@ -26,43 +18,19 @@ impl NumberBase {
             Self::Binary => 2,
         }
     }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Decimal => "Decimal",
-            Self::Octal => "Octal",
-            Self::Hexadecimal => "Hexadecimal",
-            Self::Binary => "Binary",
-        }
-    }
 }
 
 /// Basic-mode signedness. Default `Signed` keeps two's complement (current behavior).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Signedness {
     #[default]
     Signed,
     Unsigned,
 }
 
-impl Signedness {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "Signed" => Some(Self::Signed),
-            "Unsigned" => Some(Self::Unsigned),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Signed => "Signed",
-            Self::Unsigned => "Unsigned",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Rfc4648Encoding {
     Base16,
     Base32,
@@ -72,27 +40,6 @@ pub enum Rfc4648Encoding {
 }
 
 impl Rfc4648Encoding {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "Base16" => Some(Self::Base16),
-            "Base32" => Some(Self::Base32),
-            "Base32Hex" => Some(Self::Base32Hex),
-            "Base64" => Some(Self::Base64),
-            "Base64Url" => Some(Self::Base64Url),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Base16 => "Base16",
-            Self::Base32 => "Base32",
-            Self::Base32Hex => "Base32Hex",
-            Self::Base64 => "Base64",
-            Self::Base64Url => "Base64Url",
-        }
-    }
-
     /// Unsigned-long dictionary (DevToys `UnsignedLongNumberBaseDefinition`).
     pub fn dictionary(self) -> &'static str {
         match self {
@@ -1179,5 +1126,31 @@ mod tests {
         assert_eq!(fields.decimal, "abc");
         assert_others_cleared(&fields, NumberBase::Decimal);
         assert_eq!(fields.error.as_deref(), Some("非法数字"));
+    }
+
+    #[test]
+    fn signedness_and_rfc4648_serde_wire_names_match_legacy() {
+        for (val, wire) in [
+            (Signedness::Signed, "signed"),
+            (Signedness::Unsigned, "unsigned"),
+        ] {
+            let encoded = serde_json::to_value(val).unwrap();
+            assert_eq!(encoded, serde_json::json!(wire));
+            assert_eq!(serde_json::from_value::<Signedness>(encoded).unwrap(), val);
+        }
+        for (val, wire) in [
+            (Rfc4648Encoding::Base16, "base16"),
+            (Rfc4648Encoding::Base32, "base32"),
+            (Rfc4648Encoding::Base32Hex, "base32_hex"),
+            (Rfc4648Encoding::Base64, "base64"),
+            (Rfc4648Encoding::Base64Url, "base64_url"),
+        ] {
+            let encoded = serde_json::to_value(val).unwrap();
+            assert_eq!(encoded, serde_json::json!(wire));
+            assert_eq!(
+                serde_json::from_value::<Rfc4648Encoding>(encoded).unwrap(),
+                val
+            );
+        }
     }
 }

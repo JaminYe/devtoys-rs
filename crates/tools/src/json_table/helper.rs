@@ -1,6 +1,8 @@
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TableFormat {
     #[default]
     Csv,
@@ -9,28 +11,11 @@ pub enum TableFormat {
 }
 
 impl TableFormat {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "CSV" | "Csv" => Some(Self::Csv),
-            "TSV" | "Tsv" => Some(Self::Tsv),
-            "FSV" | "Fsv" => Some(Self::Fsv),
-            _ => None,
-        }
-    }
-
     pub fn delimiter(self) -> char {
         match self {
             Self::Csv => ',',
             Self::Tsv => '\t',
             Self::Fsv => ';',
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Csv => "CSV",
-            Self::Tsv => "TSV",
-            Self::Fsv => "FSV",
         }
     }
 }

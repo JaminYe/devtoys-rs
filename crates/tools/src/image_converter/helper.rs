@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
 use image::{DynamicImage, ExtendedColorType, ImageFormat, ImageReader};
+use serde::{Deserialize, Serialize};
 
 use super::is_static_image_path;
 
@@ -20,15 +21,24 @@ pub enum ImageConvertError {
     Write,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Serialized as PascalCase (`"Bmp"` | `"Jpeg"` | `"Pbm"` | `"Png"` | `"Tga"` | `"Tiff"` | `"Webp"`)
+/// to match legacy settings, accepting legacy case/extension aliases on deserialize.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImageTargetFormat {
+    #[serde(alias = "bmp", alias = "BMP")]
     Bmp,
+    #[serde(alias = "jpeg", alias = "JPEG", alias = "jpg", alias = "JPG")]
     Jpeg,
+    #[serde(alias = "pbm", alias = "PBM")]
     Pbm,
     #[default]
+    #[serde(alias = "png", alias = "PNG")]
     Png,
+    #[serde(alias = "tga", alias = "TGA")]
     Tga,
+    #[serde(alias = "tiff", alias = "TIFF")]
     Tiff,
+    #[serde(alias = "webp", alias = "WEBP")]
     Webp,
 }
 

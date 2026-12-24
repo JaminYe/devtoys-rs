@@ -5,9 +5,11 @@ use p521::ecdsa::signature::{Signer, Verifier};
 use p521::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p521::elliptic_curve::sec1::ToEncodedPoint;
 use p521::pkcs8::{DecodePrivateKey, DecodePublicKey};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum JwtAlgorithm {
     #[default]
     Hs256,
@@ -55,10 +57,6 @@ impl JwtAlgorithm {
             Self::Ps384 => "PS384",
             Self::Ps512 => "PS512",
         }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|alg| alg.as_str() == value)
     }
 
     fn to_jwt(self) -> Algorithm {
@@ -706,11 +704,21 @@ eFrXe+BKLz6ygsKsT4kQ+7541zGenyNdvw==\n\
     }
 
     #[test]
-    fn parse_es512_and_all_contains_it() {
-        assert_eq!(JwtAlgorithm::parse("ES512"), Some(JwtAlgorithm::Es512));
-        assert_eq!(JwtAlgorithm::Es512.as_str(), "ES512");
+    fn serde_roundtrip_all_algorithms_and_reject_unknown() {
         assert_eq!(JwtAlgorithm::ALL.len(), 12);
         assert!(JwtAlgorithm::ALL.contains(&JwtAlgorithm::Es512));
+        for alg in JwtAlgorithm::ALL {
+            let encoded = serde_json::to_value(alg).unwrap();
+            assert_eq!(encoded, serde_json::json!(alg.as_str()));
+            let decoded: JwtAlgorithm = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, alg);
+        }
+        for bad in ["hs256", "Hs256", "HS1024", "none", ""] {
+            assert!(
+                serde_json::from_value::<JwtAlgorithm>(serde_json::json!(bad)).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

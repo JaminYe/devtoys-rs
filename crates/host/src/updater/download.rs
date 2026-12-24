@@ -7,13 +7,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 
-use super::client::UpdateAsset;
+use super::client::ReleasePackage;
+use super::runtime::UpdaterRuntime;
 
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq)]
-pub struct DownloadProgress {
-    pub downloaded_bytes: u64,
-    pub total_bytes: Option<u64>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadEvent {
+    Progress {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Verifying,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +35,16 @@ pub enum DownloadOutcome {
         failed_path: PathBuf,
         reason: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DownloadError {
+    Cancelled,
+    CleanupFailed {
+        failed_path: PathBuf,
+        reason: String,
+    },
+    Failed(String),
 }
 
 pub fn parse_checksums_txt(content: &str, target_filename: &str) -> Option<String> {
@@ -55,12 +68,25 @@ pub fn parse_checksums_txt(content: &str, target_filename: &str) -> Option<Strin
     None
 }
 
-pub fn compute_sha256(path: &Path) -> Result<String, std::io::Error> {
-    let mut file = File::open(path)?;
+enum HashReadError {
+    Cancelled,
+    Io(std::io::Error),
+}
+
+fn compute_sha256_from_reader(
+    reader: &mut dyn Read,
+    cancel: &AtomicBool,
+) -> Result<String, HashReadError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(HashReadError::Cancelled);
+    }
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buffer)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(HashReadError::Cancelled);
+        }
+        let n = reader.read(&mut buffer).map_err(HashReadError::Io)?;
         if n == 0 {
             break;
         }
@@ -69,138 +95,35 @@ pub fn compute_sha256(path: &Path) -> Result<String, std::io::Error> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-pub trait FileDownloader: Send + Sync {
-    fn download(
-        &self,
-        url: &str,
-        dest: &Path,
-        cancel: &AtomicBool,
-        on_progress: &dyn Fn(u64, Option<u64>),
-    ) -> Result<(), String>;
-
-    fn fetch_text(&self, url: &str) -> Result<String, String>;
-}
-
-pub struct UreqFileDownloader;
-
-fn create_agent(connect_secs: u64, read_secs: u64) -> ureq::Agent {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(connect_secs))
-        .timeout_read(std::time::Duration::from_secs(read_secs))
-        .user_agent(&format!("devtoys-rs/{}", crate::version::CURRENT_VERSION));
-
-    if let Some(proxy_url) = super::client::detect_proxy_url() {
-        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-
-    builder.build()
-}
-
-impl FileDownloader for UreqFileDownloader {
-    fn download(
-        &self,
-        url: &str,
-        dest: &Path,
-        cancel: &AtomicBool,
-        on_progress: &dyn Fn(u64, Option<u64>),
-    ) -> Result<(), String> {
-        let agent = create_agent(15, 20);
-
-        let resp = agent.get(url).call().map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("下载请求失败（HTTP {code}）"),
-            ureq::Error::Transport(_) => "网络连接中断或失败，请检查网络设置后重试".to_string(),
-        })?;
-        let total_bytes = resp
-            .header("Content-Length")
-            .and_then(|val| val.parse::<u64>().ok());
-
-        let part_path = dest.with_extension("part");
-        if let Some(parent) = part_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-
-        let mut file =
-            File::create(&part_path).map_err(|e| format!("创建临时下载文件失败：{e}"))?;
-
-        let mut reader = resp.into_reader();
-        let mut buffer = [0u8; 64 * 1024];
-        let mut downloaded: u64 = 0;
-
-        let download_res = (|| -> Result<(), String> {
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("cancelled".into());
-                }
-
-                let n = reader
-                    .read(&mut buffer)
-                    .map_err(|e| format!("数据流读取中断：{e}"))?;
-
-                if n == 0 {
-                    break;
-                }
-
-                file.write_all(&buffer[..n])
-                    .map_err(|e| format!("写入临时文件失败：{e}"))?;
-
-                downloaded += n as u64;
-                on_progress(downloaded, total_bytes);
-            }
-
-            file.flush()
-                .map_err(|e| format!("刷新文件缓冲区失败：{e}"))?;
-            Ok(())
-        })();
-
-        drop(file);
-
-        let remove_part = |path: &Path| -> Result<(), String> {
-            if path.exists() {
-                if let Err(cleanup_err) = fs::remove_file(path) {
-                    return Err(format!("cleanup_failed|{}|{}", path.display(), cleanup_err));
-                }
-            }
-            Ok(())
-        };
-
-        if let Err(e) = download_res {
-            remove_part(&part_path)?;
-            return Err(e);
-        }
-        if let Some(expected_size) = total_bytes {
-            if downloaded != expected_size {
-                remove_part(&part_path)?;
-                return Err(format!(
-                    "下载文件大小与 Content-Length 不符（已下载 {downloaded} 字节，预期 {expected_size} 字节）"
-                ));
-            }
-        }
-
-        if let Err(e) = fs::rename(&part_path, dest) {
-            remove_part(&part_path)?;
-            return Err(format!("重命名下载文件失败：{e}"));
-        }
-
-        Ok(())
-    }
-
-    fn fetch_text(&self, url: &str) -> Result<String, String> {
-        let agent = create_agent(10, 10);
-
-        let resp = agent.get(url).call().map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("请求校验文件失败（HTTP {code}）"),
-            ureq::Error::Transport(_) => "网络连接超时或中断，获取校验文件失败".to_string(),
-        })?;
-        resp.into_string()
-            .map_err(|e| format!("读取校验文件内容失败：{e}"))
+pub fn compute_sha256(path: &Path) -> Result<String, std::io::Error> {
+    let mut file = File::open(path)?;
+    let never_cancel = AtomicBool::new(false);
+    match compute_sha256_from_reader(&mut file, &never_cancel) {
+        Ok(hash) => Ok(hash),
+        Err(HashReadError::Io(err)) => Err(err),
+        Err(HashReadError::Cancelled) => unreachable!("never_cancel is always false"),
     }
 }
 
-fn cleanup_staging_file(path: &Path, action_desc: &str) -> Result<(), DownloadOutcome> {
+fn cleanup_part_file(runtime: &dyn UpdaterRuntime, path: &Path) -> Result<(), DownloadError> {
     if path.exists() {
-        if let Err(err) = fs::remove_file(path) {
+        if let Err(cleanup_err) = runtime.remove_file(path) {
+            return Err(DownloadError::CleanupFailed {
+                failed_path: path.to_path_buf(),
+                reason: format!("清理临时文件失败：{cleanup_err}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_staging_file(
+    runtime: &dyn UpdaterRuntime,
+    path: &Path,
+    action_desc: &str,
+) -> Result<(), DownloadOutcome> {
+    if path.exists() {
+        if let Err(err) = runtime.remove_file(path) {
             return Err(DownloadOutcome::CleanupFailed {
                 failed_path: path.to_path_buf(),
                 reason: format!("{action_desc}：{err}"),
@@ -210,24 +133,108 @@ fn cleanup_staging_file(path: &Path, action_desc: &str) -> Result<(), DownloadOu
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn download_and_verify<D: FileDownloader>(
-    downloader: &D,
-    installer_asset: &UpdateAsset,
-    checksum_asset: Option<&UpdateAsset>,
-    target_version: &str,
-    target_dir: &Path,
+fn stream_to_staging(
+    runtime: &dyn UpdaterRuntime,
+    url: &str,
+    staging_dest: &Path,
+    cancel: &AtomicBool,
+    on_event: &impl Fn(DownloadEvent),
+) -> Result<(), DownloadError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
+
+    let mut stream = runtime.open_download(url).map_err(DownloadError::Failed)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
+
+    let part_path = staging_dest.with_extension("part");
+    if let Some(parent) = part_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let mut file = File::create(&part_path)
+        .map_err(|e| DownloadError::Failed(format!("创建临时下载文件失败：{e}")))?;
+
+    let mut buffer = [0u8; 64 * 1024];
+    let mut downloaded: u64 = 0;
+
+    let download_res = (|| -> Result<(), DownloadError> {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DownloadError::Cancelled);
+            }
+
+            let n = stream
+                .reader
+                .read(&mut buffer)
+                .map_err(|e| DownloadError::Failed(format!("数据流读取中断：{e}")))?;
+
+            if n == 0 {
+                break;
+            }
+
+            file.write_all(&buffer[..n])
+                .map_err(|e| DownloadError::Failed(format!("写入临时文件失败：{e}")))?;
+
+            downloaded += n as u64;
+            on_event(DownloadEvent::Progress {
+                downloaded_bytes: downloaded,
+                total_bytes: stream.total_bytes,
+            });
+        }
+
+        file.flush()
+            .map_err(|e| DownloadError::Failed(format!("刷新文件缓冲区失败：{e}")))?;
+        Ok(())
+    })();
+
+    drop(file);
+
+    if let Err(err) = download_res {
+        cleanup_part_file(runtime, &part_path)?;
+        return Err(err);
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        cleanup_part_file(runtime, &part_path)?;
+        return Err(DownloadError::Cancelled);
+    }
+
+    if let Some(expected_size) = stream.total_bytes {
+        if downloaded != expected_size {
+            cleanup_part_file(runtime, &part_path)?;
+            return Err(DownloadError::Failed(format!(
+                "下载文件大小与 Content-Length 不符（已下载 {downloaded} 字节，预期 {expected_size} 字节）"
+            )));
+        }
+    }
+
+    if let Err(e) = fs::rename(&part_path, staging_dest) {
+        cleanup_part_file(runtime, &part_path)?;
+        return Err(DownloadError::Failed(format!("重命名下载文件失败：{e}")));
+    }
+
+    Ok(())
+}
+
+pub(super) fn download_and_verify(
+    runtime: &dyn UpdaterRuntime,
+    package: &ReleasePackage,
     task_id: u64,
     cancel: &AtomicBool,
-    on_progress: impl Fn(u64, Option<u64>),
+    on_event: impl Fn(DownloadEvent),
 ) -> DownloadOutcome {
+    let installer_asset = &package.asset;
+
     // 1. Resolve expected SHA-256 hash
     // Priority 1: Direct Release asset SHA-256 digest
     // Priority 2: Fallback to checksums.txt in the same release
     let expected_hash = match &installer_asset.sha256 {
         Some(hash) => hash.clone(),
-        None => match checksum_asset {
-            Some(cs_asset) => match downloader.fetch_text(&cs_asset.download_url) {
+        None => match package.checksum_asset.as_ref() {
+            Some(cs_asset) => match runtime.fetch_text(&cs_asset.download_url) {
                 Ok(content) => match parse_checksums_txt(&content, &installer_asset.name) {
                     Some(hash) => hash,
                     None => {
@@ -260,49 +267,78 @@ pub fn download_and_verify<D: FileDownloader>(
         return DownloadOutcome::Cancelled;
     }
 
-    // 2. Download to task-specific staging file
-    let _ = fs::create_dir_all(target_dir);
+    // 2. Stream download to task-specific staging file
+    let target_dir = runtime.update_dir();
+    let _ = fs::create_dir_all(&target_dir);
     let final_dest = target_dir.join(&installer_asset.name);
     let staging_dest = target_dir.join(format!("{}.task_{}.tmp", installer_asset.name, task_id));
 
-    if let Err(e) = downloader.download(
+    match stream_to_staging(
+        runtime,
         &installer_asset.download_url,
         &staging_dest,
         cancel,
-        &on_progress,
+        &on_event,
     ) {
-        if let Some(rest) = e.strip_prefix("cleanup_failed|") {
-            if let Some((path_str, err_msg)) = rest.split_once('|') {
-                return DownloadOutcome::CleanupFailed {
-                    failed_path: PathBuf::from(path_str),
-                    reason: format!("清理临时文件失败：{err_msg}"),
-                };
+        Ok(()) => {}
+        Err(DownloadError::CleanupFailed {
+            failed_path,
+            reason,
+        }) => {
+            return DownloadOutcome::CleanupFailed {
+                failed_path,
+                reason,
+            };
+        }
+        Err(DownloadError::Cancelled) => {
+            if let Err(outcome) = cleanup_staging_file(runtime, &staging_dest, "清理临时文件失败")
+            {
+                return outcome;
             }
-        }
-        if let Err(outcome) = cleanup_staging_file(&staging_dest, "清理临时文件失败") {
-            return outcome;
-        }
-        if e == "cancelled" || cancel.load(Ordering::Relaxed) {
             return DownloadOutcome::Cancelled;
         }
-        return DownloadOutcome::Failed {
-            reason: format!("下载安装包失败：{e}"),
-            can_retry: true,
-        };
+        Err(DownloadError::Failed(reason)) => {
+            if let Err(outcome) = cleanup_staging_file(runtime, &staging_dest, "清理临时文件失败")
+            {
+                return outcome;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return DownloadOutcome::Cancelled;
+            }
+            return DownloadOutcome::Failed {
+                reason: format!("下载安装包失败：{reason}"),
+                can_retry: true,
+            };
+        }
     }
 
     if cancel.load(Ordering::Relaxed) {
-        if let Err(outcome) = cleanup_staging_file(&staging_dest, "清理临时文件失败") {
+        if let Err(outcome) = cleanup_staging_file(runtime, &staging_dest, "清理临时文件失败")
+        {
             return outcome;
         }
         return DownloadOutcome::Cancelled;
     }
 
-    // 3. 计算并校验 SHA-256 摘要
-    let computed_hash = match compute_sha256(&staging_dest) {
+    // 3. Notify verifying phase before computing SHA-256
+    on_event(DownloadEvent::Verifying);
+
+    let computed_hash = match runtime
+        .open_file(&staging_dest)
+        .map_err(HashReadError::Io)
+        .and_then(|mut reader| compute_sha256_from_reader(&mut *reader, cancel))
+    {
         Ok(h) => h,
-        Err(e) => {
-            if let Err(outcome) = cleanup_staging_file(&staging_dest, "校验失败后清理临时文件失败")
+        Err(HashReadError::Cancelled) => {
+            if let Err(outcome) = cleanup_staging_file(runtime, &staging_dest, "清理临时文件失败")
+            {
+                return outcome;
+            }
+            return DownloadOutcome::Cancelled;
+        }
+        Err(HashReadError::Io(e)) => {
+            if let Err(outcome) =
+                cleanup_staging_file(runtime, &staging_dest, "校验失败后清理临时文件失败")
             {
                 return outcome;
             }
@@ -314,7 +350,8 @@ pub fn download_and_verify<D: FileDownloader>(
     };
 
     if !computed_hash.eq_ignore_ascii_case(&expected_hash) {
-        if let Err(outcome) = cleanup_staging_file(&staging_dest, "校验失败后清理损坏文件失败")
+        if let Err(outcome) =
+            cleanup_staging_file(runtime, &staging_dest, "校验失败后清理损坏文件失败")
         {
             return outcome;
         }
@@ -326,17 +363,19 @@ pub fn download_and_verify<D: FileDownloader>(
         };
     }
 
-    // 校验完成后检查是否已取消；若取消则收尾清理并退出，严禁进入安装就绪
+    // Check cancellation after verification so a cancelled task never becomes ReadyToInstall
     if cancel.load(Ordering::Relaxed) {
-        if let Err(outcome) = cleanup_staging_file(&staging_dest, "清理临时文件失败") {
+        if let Err(outcome) = cleanup_staging_file(runtime, &staging_dest, "清理临时文件失败")
+        {
             return outcome;
         }
         return DownloadOutcome::Cancelled;
     }
 
-    // 4. 校验通过 - 安全重命名至目标安装文件
+    // 4. Verified - promote staging file to final destination
     if let Err(e) = fs::rename(&staging_dest, &final_dest) {
-        if let Err(outcome) = cleanup_staging_file(&staging_dest, "重命名失败后清理临时文件失败")
+        if let Err(outcome) =
+            cleanup_staging_file(runtime, &staging_dest, "重命名失败后清理临时文件失败")
         {
             return outcome;
         }
@@ -345,15 +384,71 @@ pub fn download_and_verify<D: FileDownloader>(
             can_retry: true,
         };
     }
+
     DownloadOutcome::Success {
         installer_path: final_dest,
         expected_sha256: expected_hash,
-        target_version: target_version.to_string(),
+        target_version: package.latest_version.clone(),
     }
 }
+
 #[cfg(test)]
 mod tests {
+    use super::super::client::UpdateAsset;
+    use super::super::runtime::test_support::TestRuntime;
+    use super::super::runtime::DownloadStream;
     use super::*;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    fn sample_package(
+        name: &str,
+        size: u64,
+        sha256: Option<String>,
+        with_checksum: bool,
+    ) -> ReleasePackage {
+        ReleasePackage {
+            current_version: "0.1.0".into(),
+            latest_version: "0.2.0".into(),
+            release_url: "http://mock/release".into(),
+            release_notes: None,
+            asset: UpdateAsset {
+                name: name.into(),
+                download_url: "http://mock/setup.exe".into(),
+                size,
+                sha256,
+            },
+            checksum_asset: with_checksum.then(|| UpdateAsset {
+                name: "checksums.txt".into(),
+                download_url: "http://mock/checksums.txt".into(),
+                size: 100,
+                sha256: None,
+            }),
+        }
+    }
+
+    struct ChunkedCancelReader {
+        chunks: Vec<Vec<u8>>,
+        index: usize,
+        cancel_after_chunk: Option<usize>,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl Read for ChunkedCancelReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.index >= self.chunks.len() {
+                return Ok(0);
+            }
+            let chunk = &self.chunks[self.index];
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            self.index += 1;
+            if self.cancel_after_chunk == Some(self.index) {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(n)
+        }
+    }
 
     #[test]
     fn parse_checksums_various_formats() {
@@ -368,84 +463,42 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  devtoys-x86_64
             Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into())
         );
 
-        // Case insensitive match on filename
         let found2 = parse_checksums_txt(text, "DEVTOYS-X86_64-PC-WINDOWS-MSVC-SETUP.EXE");
         assert_eq!(
             found2,
             Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into())
         );
 
-        // Missing file
         assert_eq!(parse_checksums_txt(text, "other.exe"), None);
     }
 
-    struct MockDownloader {
-        download_data: Result<Vec<u8>, String>,
-        checksum_text: Result<String, String>,
-    }
-
-    impl FileDownloader for MockDownloader {
-        fn download(
-            &self,
-            _url: &str,
-            dest: &Path,
-            cancel: &AtomicBool,
-            on_progress: &dyn Fn(u64, Option<u64>),
-        ) -> Result<(), String> {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("cancelled".into());
-            }
-            match &self.download_data {
-                Ok(bytes) => {
-                    on_progress(bytes.len() as u64, Some(bytes.len() as u64));
-                    fs::write(dest, bytes).map_err(|e| e.to_string())?;
-                    Ok(())
-                }
-                Err(e) => Err(e.clone()),
-            }
-        }
-
-        fn fetch_text(&self, _url: &str) -> Result<String, String> {
-            self.checksum_text.clone()
-        }
-    }
-
     #[test]
-    fn download_success_and_verify_sha256() {
-        let dir = tempfile::tempdir().unwrap();
+    fn download_emits_progress_then_verifying_before_final_install_ready() {
         let payload = b"devtoys-installer-binary-data";
         let expected_hash = hex::encode(Sha256::digest(payload));
-
         let checksum_text = format!("{expected_hash}  devtoys-x86_64-pc-windows-msvc-setup.exe\n");
-        let downloader = MockDownloader {
-            download_data: Ok(payload.to_vec()),
-            checksum_text: Ok(checksum_text),
-        };
 
-        let installer_asset = UpdateAsset {
-            name: "devtoys-x86_64-pc-windows-msvc-setup.exe".into(),
-            download_url: "http://mock/setup.exe".into(),
-            size: payload.len() as u64,
-            sha256: None,
-        };
-        let checksum_asset = UpdateAsset {
-            name: "checksums.txt".into(),
-            download_url: "http://mock/checksums.txt".into(),
-            size: 100,
-            sha256: None,
-        };
+        let runtime = TestRuntime::new()
+            .with_default_text(Ok(checksum_text))
+            .with_download_bytes(payload.to_vec());
+        let package = sample_package(
+            "devtoys-x86_64-pc-windows-msvc-setup.exe",
+            payload.len() as u64,
+            None,
+            true,
+        );
+        let final_dest = runtime.update_dir_path().join(&package.asset.name);
 
         let cancel = AtomicBool::new(false);
-        let outcome = download_and_verify(
-            &downloader,
-            &installer_asset,
-            Some(&checksum_asset),
-            "0.2.0",
-            dir.path(),
-            1,
-            &cancel,
-            |_, _| {},
-        );
+        let events = Mutex::new(Vec::new());
+        let final_exists_at_verifying = AtomicBool::new(true);
+
+        let outcome = download_and_verify(&runtime, &package, 1, &cancel, |event| {
+            if matches!(event, DownloadEvent::Verifying) {
+                final_exists_at_verifying.store(final_dest.exists(), Ordering::Relaxed);
+            }
+            events.lock().unwrap().push(event);
+        });
 
         match outcome {
             DownloadOutcome::Success {
@@ -453,131 +506,227 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  devtoys-x86_64
                 expected_sha256,
                 target_version,
             } => {
+                assert_eq!(installer_path, final_dest);
                 assert!(installer_path.exists());
                 assert_eq!(expected_sha256, expected_hash);
                 assert_eq!(target_version, "0.2.0");
             }
             other => panic!("Expected Success, got {other:?}"),
         }
+
+        let recorded = events.into_inner().unwrap();
+        assert_eq!(
+            recorded,
+            vec![
+                DownloadEvent::Progress {
+                    downloaded_bytes: payload.len() as u64,
+                    total_bytes: Some(payload.len() as u64),
+                },
+                DownloadEvent::Verifying,
+            ]
+        );
+        assert!(
+            !final_exists_at_verifying.load(Ordering::Relaxed),
+            "Verifying event must be emitted before final rename"
+        );
     }
 
     #[test]
-    fn download_corrupted_payload_fails_and_deletes_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let payload = b"devtoys-installer-binary-data";
+    fn download_corrupted_payload_fails_and_deletes_staging_preserving_other_final_dest() {
+        let payload = b"task-1-corrupted-data";
         let bad_hash = "0000000000000000000000000000000000000000000000000000000000000000";
 
-        let checksum_text = format!("{bad_hash}  devtoys-x86_64-pc-windows-msvc-setup.exe\n");
-        let downloader = MockDownloader {
-            download_data: Ok(payload.to_vec()),
-            checksum_text: Ok(checksum_text),
-        };
-
-        let installer_asset = UpdateAsset {
-            name: "devtoys-x86_64-pc-windows-msvc-setup.exe".into(),
-            download_url: "http://mock/setup.exe".into(),
-            size: payload.len() as u64,
-            sha256: None,
-        };
-        let checksum_asset = UpdateAsset {
-            name: "checksums.txt".into(),
-            download_url: "http://mock/checksums.txt".into(),
-            size: 100,
-            sha256: None,
-        };
+        let runtime = TestRuntime::new().with_download_bytes(payload.to_vec());
+        let package = sample_package(
+            "devtoys-setup.exe",
+            payload.len() as u64,
+            Some(bad_hash.into()),
+            false,
+        );
+        fs::create_dir_all(runtime.update_dir_path()).unwrap();
+        let final_dest = runtime.update_dir_path().join(&package.asset.name);
+        fs::write(&final_dest, b"already-verified-installer-from-task-2").unwrap();
 
         let cancel = AtomicBool::new(false);
-        let outcome = download_and_verify(
-            &downloader,
-            &installer_asset,
-            Some(&checksum_asset),
-            "0.2.0",
-            dir.path(),
-            1,
-            &cancel,
-            |_, _| {},
-        );
+        let outcome = download_and_verify(&runtime, &package, 1, &cancel, |_| {});
 
         match outcome {
             DownloadOutcome::Failed { reason, can_retry } => {
                 assert!(can_retry);
                 assert!(reason.contains("SHA-256 校验不匹配"));
-                let dest = dir.path().join(&installer_asset.name);
-                assert!(!dest.exists(), "Corrupted file must be deleted");
             }
             other => panic!("Expected Failed, got {other:?}"),
+        }
+        let task_1_staging = runtime
+            .update_dir_path()
+            .join("devtoys-setup.exe.task_1.tmp");
+        assert!(!task_1_staging.exists());
+        assert_eq!(
+            fs::read(&final_dest).unwrap(),
+            b"already-verified-installer-from-task-2"
+        );
+    }
+
+    #[test]
+    fn download_cancelled_mid_stream_cleans_up_part_and_preserves_other_final_dest() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reader_cancel = cancel.clone();
+        let runtime = TestRuntime::new().with_download_factory(move |_| {
+            Ok(DownloadStream {
+                reader: Box::new(ChunkedCancelReader {
+                    chunks: vec![b"first-chunk".to_vec(), b"second-chunk".to_vec()],
+                    index: 0,
+                    cancel_after_chunk: Some(1),
+                    cancel: reader_cancel.clone(),
+                }),
+                total_bytes: Some(23),
+            })
+        });
+        let package = sample_package(
+            "devtoys-setup.exe",
+            23,
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into()),
+            false,
+        );
+        fs::create_dir_all(runtime.update_dir_path()).unwrap();
+        let final_dest = runtime.update_dir_path().join(&package.asset.name);
+        fs::write(&final_dest, b"already-verified-installer-from-task-2").unwrap();
+
+        let events = Mutex::new(Vec::new());
+        let outcome = download_and_verify(&runtime, &package, 1, &cancel, |ev| {
+            events.lock().unwrap().push(ev);
+        });
+
+        assert_eq!(outcome, DownloadOutcome::Cancelled);
+        assert!(
+            !events
+                .into_inner()
+                .unwrap()
+                .contains(&DownloadEvent::Verifying),
+            "Cancelled stream must not enter Verifying"
+        );
+        assert!(!runtime
+            .update_dir_path()
+            .join("devtoys-setup.exe.task_1.part")
+            .exists());
+        assert!(!runtime
+            .update_dir_path()
+            .join("devtoys-setup.exe.task_1.tmp")
+            .exists());
+        assert_eq!(
+            fs::read(&final_dest).unwrap(),
+            b"already-verified-installer-from-task-2"
+        );
+    }
+
+    #[test]
+    fn download_part_cleanup_failure_returns_structured_cleanup_failed() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reader_cancel = cancel.clone();
+        let runtime = TestRuntime::new().with_download_factory(move |_| {
+            Ok(DownloadStream {
+                reader: Box::new(ChunkedCancelReader {
+                    chunks: vec![b"partial".to_vec(), b"more".to_vec()],
+                    index: 0,
+                    cancel_after_chunk: Some(1),
+                    cancel: reader_cancel.clone(),
+                }),
+                total_bytes: Some(11),
+            })
+        });
+        runtime.queue_remove_failure("文件正由另一进程使用");
+
+        let package = sample_package(
+            "devtoys-setup.exe",
+            11,
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into()),
+            false,
+        );
+
+        let outcome = download_and_verify(&runtime, &package, 7, &cancel, |_| {});
+
+        let expected_part = runtime
+            .update_dir_path()
+            .join("devtoys-setup.exe.task_7.part");
+        match outcome {
+            DownloadOutcome::CleanupFailed {
+                failed_path,
+                reason,
+            } => {
+                assert_eq!(failed_path, expected_part);
+                assert!(reason.contains("清理临时文件失败"));
+                assert!(reason.contains("文件正由另一进程使用"));
+                assert!(failed_path.exists());
+            }
+            other => panic!("Expected CleanupFailed, got {other:?}"),
         }
     }
 
     #[test]
-    fn download_cancelled_cleans_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let payload = b"devtoys-installer-binary-data";
+    fn download_cancelled_during_verifying_cleans_up_staging() {
+        let payload = b"valid-installer-payload";
         let expected_hash = hex::encode(Sha256::digest(payload));
-
-        let checksum_text = format!("{expected_hash}  devtoys-x86_64-pc-windows-msvc-setup.exe\n");
-        let downloader = MockDownloader {
-            download_data: Ok(payload.to_vec()),
-            checksum_text: Ok(checksum_text),
-        };
-
-        let installer_asset = UpdateAsset {
-            name: "devtoys-x86_64-pc-windows-msvc-setup.exe".into(),
-            download_url: "http://mock/setup.exe".into(),
-            size: payload.len() as u64,
-            sha256: None,
-        };
-        let checksum_asset = UpdateAsset {
-            name: "checksums.txt".into(),
-            download_url: "http://mock/checksums.txt".into(),
-            size: 100,
-            sha256: None,
-        };
-
-        let cancel = AtomicBool::new(true); // Cancelled from the start
-        let outcome = download_and_verify(
-            &downloader,
-            &installer_asset,
-            Some(&checksum_asset),
-            "0.2.0",
-            dir.path(),
-            1,
-            &cancel,
-            |_, _| {},
+        let runtime = TestRuntime::new().with_download_bytes(payload.to_vec());
+        let package = sample_package(
+            "devtoys-setup.exe",
+            payload.len() as u64,
+            Some(expected_hash),
+            false,
         );
+        let cancel = AtomicBool::new(false);
+
+        let outcome = download_and_verify(&runtime, &package, 3, &cancel, |ev| {
+            if matches!(ev, DownloadEvent::Verifying) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
 
         assert_eq!(outcome, DownloadOutcome::Cancelled);
-        let dest = dir.path().join(&installer_asset.name);
-        assert!(!dest.exists());
+        assert!(!runtime
+            .update_dir_path()
+            .join("devtoys-setup.exe.task_3.tmp")
+            .exists());
+        assert!(!runtime.update_dir_path().join("devtoys-setup.exe").exists());
+    }
+
+    #[test]
+    fn download_content_length_mismatch_fails_and_cleans_up_part() {
+        let runtime = TestRuntime::new().with_download_factory(|_| {
+            Ok(DownloadStream {
+                reader: Box::new(io::Cursor::new(b"short".to_vec())),
+                total_bytes: Some(999),
+            })
+        });
+        let package = sample_package(
+            "devtoys-setup.exe",
+            999,
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into()),
+            false,
+        );
+        let cancel = AtomicBool::new(false);
+
+        let outcome = download_and_verify(&runtime, &package, 2, &cancel, |_| {});
+
+        match outcome {
+            DownloadOutcome::Failed { reason, can_retry } => {
+                assert!(can_retry);
+                assert!(reason.contains("Content-Length 不符"));
+            }
+            other => panic!("Expected Failed, got {other:?}"),
+        }
+        assert!(!runtime
+            .update_dir_path()
+            .join("devtoys-setup.exe.task_2.part")
+            .exists());
     }
 
     #[test]
     fn download_missing_checksums_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let downloader = MockDownloader {
-            download_data: Ok(vec![]),
-            checksum_text: Ok("".into()),
-        };
-
-        let installer_asset = UpdateAsset {
-            name: "devtoys-x86_64-pc-windows-msvc-setup.exe".into(),
-            download_url: "http://mock/setup.exe".into(),
-            size: 100,
-            sha256: None,
-        };
-
+        let runtime = TestRuntime::new().with_download_bytes(vec![]);
+        let package = sample_package("devtoys-x86_64-pc-windows-msvc-setup.exe", 100, None, false);
         let cancel = AtomicBool::new(false);
-        // None checksum asset
-        let outcome = download_and_verify(
-            &downloader,
-            &installer_asset,
-            None,
-            "0.2.0",
-            dir.path(),
-            1,
-            &cancel,
-            |_, _| {},
-        );
+
+        let outcome = download_and_verify(&runtime, &package, 1, &cancel, |_| {});
 
         match outcome {
             DownloadOutcome::Failed { reason, can_retry } => {
@@ -590,33 +739,20 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  devtoys-x86_64
 
     #[test]
     fn download_uses_direct_sha256_digest_without_checksums_txt() {
-        let dir = tempfile::tempdir().unwrap();
         let payload = b"devtoys-installer-binary-data";
         let expected_hash = hex::encode(Sha256::digest(payload));
-
-        let downloader = MockDownloader {
-            download_data: Ok(payload.to_vec()),
-            checksum_text: Err("Should not be fetched".into()),
-        };
-
-        let installer_asset = UpdateAsset {
-            name: "devtoys-x86_64-pc-windows-msvc-setup.exe".into(),
-            download_url: "http://mock/setup.exe".into(),
-            size: payload.len() as u64,
-            sha256: Some(expected_hash.clone()),
-        };
-
-        let cancel = AtomicBool::new(false);
-        let outcome = download_and_verify(
-            &downloader,
-            &installer_asset,
-            None,
-            "0.2.0",
-            dir.path(),
-            1,
-            &cancel,
-            |_, _| {},
+        let runtime = TestRuntime::new()
+            .with_default_text(Err("Should not be fetched".into()))
+            .with_download_bytes(payload.to_vec());
+        let package = sample_package(
+            "devtoys-x86_64-pc-windows-msvc-setup.exe",
+            payload.len() as u64,
+            Some(expected_hash.clone()),
+            false,
         );
+        let cancel = AtomicBool::new(false);
+
+        let outcome = download_and_verify(&runtime, &package, 1, &cancel, |_| {});
 
         match outcome {
             DownloadOutcome::Success {
@@ -630,97 +766,5 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  devtoys-x86_64
             }
             other => panic!("Expected Success, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn download_cancelled_cleans_up_staging_and_preserves_other_task_final_dest() {
-        let dir = tempfile::tempdir().unwrap();
-        let installer_name = "devtoys-setup.exe";
-        let final_dest = dir.path().join(installer_name);
-        fs::write(&final_dest, b"already-verified-installer-from-task-2").unwrap();
-
-        let downloader = MockDownloader {
-            download_data: Ok(b"task-1-data".to_vec()),
-            checksum_text: Ok("".into()),
-        };
-        let installer_asset = UpdateAsset {
-            name: installer_name.into(),
-            download_url: "http://mock/setup.exe".into(),
-            size: 100,
-            sha256: Some("abcd".into()),
-        };
-
-        let cancel = AtomicBool::new(true);
-        let outcome = download_and_verify(
-            &downloader,
-            &installer_asset,
-            None,
-            "0.2.0",
-            dir.path(),
-            1, // task 1
-            &cancel,
-            |_, _| {},
-        );
-
-        assert_eq!(outcome, DownloadOutcome::Cancelled);
-        let task_1_staging = dir.path().join(format!("{installer_name}.task_1.tmp"));
-        assert!(
-            !task_1_staging.exists(),
-            "Task 1 staging file must be cleaned up"
-        );
-        assert!(
-            final_dest.exists(),
-            "Other task's final dest must remain untouched"
-        );
-        assert_eq!(
-            fs::read(&final_dest).unwrap(),
-            b"already-verified-installer-from-task-2"
-        );
-    }
-
-    #[test]
-    fn download_corrupted_payload_cleans_up_staging_and_preserves_other_task_final_dest() {
-        let dir = tempfile::tempdir().unwrap();
-        let installer_name = "devtoys-setup.exe";
-        let final_dest = dir.path().join(installer_name);
-        fs::write(&final_dest, b"already-verified-installer-from-task-2").unwrap();
-
-        let downloader = MockDownloader {
-            download_data: Ok(b"task-1-corrupted-data".to_vec()),
-            checksum_text: Ok("".into()),
-        };
-        let installer_asset = UpdateAsset {
-            name: installer_name.into(),
-            download_url: "http://mock/setup.exe".into(),
-            size: 100,
-            sha256: Some("0000000000000000000000000000000000000000000000000000000000000000".into()),
-        };
-
-        let cancel = AtomicBool::new(false);
-        let outcome = download_and_verify(
-            &downloader,
-            &installer_asset,
-            None,
-            "0.2.0",
-            dir.path(),
-            1, // task 1
-            &cancel,
-            |_, _| {},
-        );
-
-        assert!(matches!(outcome, DownloadOutcome::Failed { .. }));
-        let task_1_staging = dir.path().join(format!("{installer_name}.task_1.tmp"));
-        assert!(
-            !task_1_staging.exists(),
-            "Task 1 staging file must be deleted on sha mismatch"
-        );
-        assert!(
-            final_dest.exists(),
-            "Other task's final dest must NOT be deleted by task 1 failure"
-        );
-        assert_eq!(
-            fs::read(&final_dest).unwrap(),
-            b"already-verified-installer-from-task-2"
-        );
     }
 }

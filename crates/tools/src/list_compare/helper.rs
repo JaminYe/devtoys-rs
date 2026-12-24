@@ -1,33 +1,15 @@
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ListMode {
     #[default]
     AInterB,
     AUnionB,
     AOnly,
     BOnly,
-}
-
-impl ListMode {
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "AInterB" => Self::AInterB,
-            "AUnionB" => Self::AUnionB,
-            "AOnly" => Self::AOnly,
-            "BOnly" => Self::BOnly,
-            _ => return None,
-        })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AInterB => "AInterB",
-            Self::AUnionB => "AUnionB",
-            Self::AOnly => "AOnly",
-            Self::BOnly => "BOnly",
-        }
-    }
 }
 
 /// Split like .NET `EnumerateLines`: CR / LF / CRLF, keep surrounding whitespace

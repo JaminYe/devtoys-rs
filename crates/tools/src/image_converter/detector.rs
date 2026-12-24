@@ -2,6 +2,8 @@ use std::path::Path;
 
 use devtoys_api::{DataTypeSpec, DetectedPayload, Detector, RawData, TYPE_FILE, TYPE_FILES};
 
+use super::parse_paths;
+
 pub const TYPE_STATIC_IMAGE_FILE: &str = "StaticImageFile";
 pub const TYPE_STATIC_IMAGE_FILES: &str = "StaticImageFiles";
 
@@ -17,14 +19,6 @@ pub fn is_static_image_path(path: &str) -> bool {
     ext.is_some_and(|e| STATIC_IMAGE_EXTENSIONS.iter().any(|want| *want == e))
 }
 
-pub fn split_paths(value: &str) -> Vec<&str> {
-    value
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect()
-}
-
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StaticImageFileDetector;
 
@@ -38,7 +32,8 @@ impl Detector for StaticImageFileDetector {
 
     fn detect(&self, _raw: &RawData, parent: Option<&DetectedPayload>) -> Option<DetectedPayload> {
         let parent = parent?;
-        if !is_static_image_path(&parent.value) {
+        let paths = parse_paths(&parent.value);
+        if paths.len() != 1 || !is_static_image_path(paths[0]) {
             return None;
         }
         Some(DetectedPayload::new(
@@ -61,7 +56,7 @@ impl Detector for StaticImageFilesDetector {
 
     fn detect(&self, _raw: &RawData, parent: Option<&DetectedPayload>) -> Option<DetectedPayload> {
         let parent = parent?;
-        let paths = split_paths(&parent.value);
+        let paths = parse_paths(&parent.value);
         if paths.is_empty() {
             return None;
         }
@@ -109,6 +104,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hit.type_name, TYPE_STATIC_IMAGE_FILES);
+    }
+
+    #[test]
+    fn detectors_accept_quoted_and_spaced_paths_consistently() {
+        let single = StaticImageFileDetector;
+        let quoted_single = single
+            .detect(
+                &RawData::Files(vec![]),
+                Some(&file_parent("  \"C:\\my photos\\cat.PNG\"  ")),
+            )
+            .unwrap();
+        assert_eq!(quoted_single.type_name, TYPE_STATIC_IMAGE_FILE);
+        assert!(single
+            .detect(&RawData::Files(vec![]), Some(&file_parent("a.png\nb.png")),)
+            .is_none());
+
+        let multi = StaticImageFilesDetector;
+        let quoted_multi = multi
+            .detect(
+                &RawData::Files(vec![]),
+                Some(&files_parent(
+                    "\"C:\\my photos\\a.png\"\r\n\n  'D:\\img\\b.webp'  \n\"\"",
+                )),
+            )
+            .unwrap();
+        assert_eq!(quoted_multi.type_name, TYPE_STATIC_IMAGE_FILES);
+        assert!(multi
+            .detect(&RawData::Files(vec![]), Some(&files_parent("\"\"\n   ")))
+            .is_none());
     }
 
     #[test]

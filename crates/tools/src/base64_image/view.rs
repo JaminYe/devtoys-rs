@@ -100,14 +100,6 @@ impl ToolView for Base64ImageView {
         self.input = encode_bytes(bytes);
         self.refresh();
     }
-
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        None
-    }
-
-    fn restore_options(&mut self, value: &serde_json::Value) {
-        let _ = value;
-    }
 }
 
 fn show_png(
@@ -318,14 +310,14 @@ mod tests {
     }
 
     #[test]
-    fn persistable_options_is_none_even_with_image() {
+    fn take_dirty_options_is_none_even_with_image() {
         let png = known_png();
         let mut view = Base64ImageView::new();
         view.on_image_received(&png, Some("image/png"));
         assert!(!view.input.is_empty());
         assert!(view.decoded.is_some());
         assert!(
-            view.persistable_options().is_none(),
+            view.take_dirty_options().is_none(),
             "Base64 image has no non-sensitive options"
         );
     }
@@ -345,6 +337,6 @@ mod tests {
         }));
         assert_eq!(view.input, before_input);
         assert_eq!(view.decoded, before_decoded);
-        assert!(view.persistable_options().is_none());
+        assert!(view.take_dirty_options().is_none());
     }
 }

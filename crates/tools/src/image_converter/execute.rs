@@ -58,13 +58,25 @@ impl ConversionBatch {
     }
 }
 
-/// Split a multi-line input into non-empty, trimmed path strings.
-pub fn parse_paths(input: &str) -> Vec<String> {
+/// 将多行路径文本拆分为规范化后的路径列表：
+/// 逐行去首尾空白、剥离成对的外层单/双引号并跳过空行。
+pub fn parse_paths(input: &str) -> Vec<&str> {
     input
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
+                .unwrap_or(trimmed)
+                .trim();
+            (!unquoted.is_empty()).then_some(unquoted)
+        })
         .collect()
 }
 
@@ -96,23 +108,21 @@ pub fn convert_memory(
 
 /// Read + convert each path in order. Never panics; an empty input yields an
 /// empty batch (`succeeded` and `failed` are both zero).
-pub fn convert_paths(paths: &[String], format: ImageTargetFormat) -> ConversionBatch {
+pub fn convert_paths<P: AsRef<Path>>(paths: &[P], format: ImageTargetFormat) -> ConversionBatch {
     let mut batch = ConversionBatch::default();
     for path in paths {
+        let path = path.as_ref();
         let result = match std::fs::read(path) {
-            Ok(bytes) => match convert_image_from(&bytes, Path::new(path), format) {
-                Ok(converted) => Ok(converted),
-                Err(err) => Err(err),
-            },
+            Ok(bytes) => convert_image_from(&bytes, path, format),
             Err(_) => Err(ImageConvertError::Read),
         };
         match result {
             Ok(bytes) => batch.successes.push(SuccessfulConversion {
-                path: PathBuf::from(path),
+                path: path.to_path_buf(),
                 bytes,
             }),
             Err(err) => batch.failures.push(FailedConversion {
-                path: PathBuf::from(path),
+                path: path.to_path_buf(),
                 error: err.to_string(),
             }),
         }
@@ -304,18 +314,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_paths_trims_and_skips_blank_lines() {
-        let parsed = parse_paths("  a.png \n\nb.jpeg\n\tc.png");
+    fn parse_paths_trims_unquotes_and_skips_blank_lines() {
+        let parsed = parse_paths(
+            "  a.png \r\n\n\"C:\\my dir\\b.jpeg\"\n\t'D:\\O\\'s\\c.png'\t\n\"\"\n'   '\nO'Brien.webp\n\"unclosed.bmp",
+        );
         assert_eq!(
             parsed,
             vec![
-                "a.png".to_string(),
-                "b.jpeg".to_string(),
-                "c.png".to_string()
+                "a.png",
+                r"C:\my dir\b.jpeg",
+                r"D:\O\'s\c.png",
+                "O'Brien.webp",
+                "\"unclosed.bmp",
             ]
         );
         assert!(parse_paths("").is_empty());
-        assert!(parse_paths("\n  \n").is_empty());
+        assert!(parse_paths("\n  \n\"  \"\n''\n").is_empty());
     }
 
     #[test]
@@ -377,7 +391,7 @@ mod tests {
 
     #[test]
     fn empty_paths_yield_empty_batch() {
-        let batch = convert_paths(&[], ImageTargetFormat::Png);
+        let batch = convert_paths(&[] as &[&str], ImageTargetFormat::Png);
 
         assert_eq!(batch.succeeded(), 0);
         assert_eq!(batch.failed(), 0);
@@ -688,19 +702,6 @@ mod tests {
             std::fs::read(dest.join("c.png")).unwrap(),
             batch.successes[1].bytes
         );
-
-        cleanup(&[&src, &dest]);
-    }
-
-    #[test]
-    fn not_calling_save_one_writes_nothing() {
-        let (src, _, _, _, batch) = three_png_successes("nosave");
-        let dest = unique_dir("dest-nosave");
-        let picked = dest.join("cancelled.png");
-
-        assert_eq!(batch.succeeded(), 3);
-        assert!(!picked.exists());
-        assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
 
         cleanup(&[&src, &dest]);
     }

@@ -1,4 +1,5 @@
 mod helper;
+mod session;
 #[cfg(feature = "gui")]
 mod view;
 

@@ -11,9 +11,11 @@ use std::sync::OnceLock;
 use skrifa::raw::TableProvider as _;
 use skrifa::MetadataProvider as _;
 
-/// Registered font name, file bytes, and face index.
+pub const HAN_SCRIPT: &str = "han";
+
+/// Script selecting this font, file bytes, and face index.
 pub struct Fallback {
-    pub name: String,
+    pub script: &'static str,
     pub bytes: Vec<u8>,
     pub index: u32,
 }
@@ -23,7 +25,7 @@ pub struct Fallback {
 /// One face is selected per entry in this order. A face covering multiple
 /// scripts is registered once. Glyphs are rasterized only when used.
 const FALLBACK_SCRIPTS: &[(&str, char, &str)] = &[
-    ("han", '\u{4e2d}', "cjk"),
+    (HAN_SCRIPT, '\u{4e2d}', "cjk"),
     ("kana", '\u{3042}', "cjk"),
     ("hangul", '\u{d55c}', "cjk"),
     ("arabic", '\u{0627}', "arabic"),
@@ -138,7 +140,7 @@ fn load() -> Vec<Fallback> {
         );
         taken.push((candidate.path.clone(), candidate.index));
         fonts.push(Fallback {
-            name: format!("fallback-{script}"),
+            script,
             bytes,
             index: candidate.index,
         });
@@ -230,7 +232,7 @@ fn probe_file(path: &Path, han: &str, best: &mut BTreeMap<&str, Candidate>) {
                 continue;
             }
             let score = face_score(&family, attributes.weight.value(), han, hint);
-            let foreign = *script == "han" && {
+            let foreign = *script == HAN_SCRIPT && {
                 let code_pages = font.os2().ok().and_then(|os2| os2.ul_code_page_range_1());
                 !covers_han_region(code_pages, han)
             };

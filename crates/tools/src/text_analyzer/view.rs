@@ -104,9 +104,9 @@ impl ToolView for TextAnalyzerView {
             ui,
             |ui| {
                 ui.vertical(|ui| {
-                    ui.label(ui::t("common.input"));
+                    ui.label(ui::LABEL_INPUT);
                     input_changed =
-                        ui::fill_code(ui, "text-in", &mut self.input, ui::t("common.input"), true);
+                        ui::fill_code(ui, "text-in", &mut self.input, ui::LABEL_INPUT, true);
                     let id = ui.id().with(egui::Id::new("text-in"));
                     if let Some(state) = egui::TextEdit::load_state(ui.ctx(), id) {
                         if let Some(range) = state.cursor.char_range() {
@@ -123,16 +123,12 @@ impl ToolView for TextAnalyzerView {
                     let s = &self.stats;
                     stat_row(ui, "选区行", &format!("{cursor_line}"));
                     stat_row(ui, "选区列", &format!("{cursor_col}"));
-                    stat_row(ui, ui::t("text_analyzer.bytes"), &format!("{}", s.bytes));
-                    stat_row(
-                        ui,
-                        ui::t("text_analyzer.characters"),
-                        &format!("{}", s.chars),
-                    );
-                    stat_row(ui, ui::t("text_analyzer.words"), &format!("{}", s.words));
+                    stat_row(ui, "字节数", &format!("{}", s.bytes));
+                    stat_row(ui, "字符数", &format!("{}", s.chars));
+                    stat_row(ui, "词数", &format!("{}", s.words));
                     stat_row(ui, "句", &format!("{}", s.sentences));
                     stat_row(ui, "段", &format!("{}", s.paragraphs));
-                    stat_row(ui, ui::t("text_analyzer.lines"), &format!("{}", s.lines));
+                    stat_row(ui, "行数", &format!("{}", s.lines));
                     stat_row(ui, "换行", s.eol.as_str());
                     ui.add_space(8.0);
                     ui.label("词频");
@@ -166,27 +162,14 @@ mod tests {
     use crate::slot::ToolView;
 
     #[test]
-    fn persistable_options_are_none() {
+    fn take_dirty_options_are_none() {
         let mut view = TextAnalyzerView::new();
         view.input = "Hello World".into();
         view.refresh_stats();
-        assert!(view.persistable_options().is_none());
+        assert!(view.take_dirty_options().is_none());
         view.restore_options(&serde_json::json!({ "input": "stolen" }));
         assert_eq!(view.input, "Hello World");
-        assert!(view.persistable_options().is_none());
-    }
-
-    #[test]
-    fn test_text_analyzer_i18n_keys() {
-        let keys = [
-            ("text_analyzer.characters", "字符数"),
-            ("text_analyzer.words", "词数"),
-            ("text_analyzer.lines", "行数"),
-            ("text_analyzer.bytes", "字节数"),
-        ];
-        for (key, zh) in keys {
-            assert_eq!(devtoys_api::t(key), zh);
-        }
+        assert!(view.take_dirty_options().is_none());
     }
 }
 

@@ -1,21 +1,42 @@
+use serde::{Deserialize, Serialize};
+
 use crate::indent::Indentation;
+use crate::options::{PersistedOptions, ToolOptions};
 use crate::slot::ToolView;
 use crate::ui;
 
 use super::helper::coerce_json_yaml_indent;
-use super::{convert_json_yaml, looks_like_json, looks_like_yaml, Conversion, ID};
+use super::{convert_json_yaml, looks_like_json, looks_like_yaml, Conversion};
 
 /// Settings JSON `direction`: `json_to_yaml` | `yaml_to_json`.
 /// `indent`: `two_spaces` | `four_spaces` | `one_tab` | `minified`.
 /// Unknown / missing → JsonToYaml + TwoSpaces. JSON→YAML illegal indent is coerced.
-const DEFAULT_DIRECTION: Conversion = Conversion::JsonToYaml;
-const DEFAULT_INDENT: Indentation = Indentation::TwoSpaces;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct JsonYamlOptions {
+    direction: Conversion,
+    indent: Indentation,
+}
+
+impl JsonYamlOptions {
+    fn allowed_indents(self) -> &'static [Indentation] {
+        match self.direction {
+            Conversion::JsonToYaml => &Indentation::SPACES_ONLY,
+            Conversion::YamlToJson => &Indentation::ALL,
+        }
+    }
+}
+
+impl ToolOptions for JsonYamlOptions {
+    fn normalize(&mut self) {
+        self.indent = coerce_json_yaml_indent(self.direction, self.indent);
+    }
+}
 
 pub struct JsonYamlView {
     input: String,
     output: String,
-    direction: Conversion,
-    indent: Indentation,
+    options: PersistedOptions<JsonYamlOptions>,
     error: Option<String>,
 }
 
@@ -24,8 +45,7 @@ impl JsonYamlView {
         Self {
             input: String::new(),
             output: String::new(),
-            direction: Conversion::JsonToYaml,
-            indent: Indentation::TwoSpaces,
+            options: PersistedOptions::new(),
             error: None,
         }
     }
@@ -36,7 +56,7 @@ impl JsonYamlView {
             self.output.clear();
             return;
         }
-        match convert_json_yaml(&self.input, self.direction, self.indent) {
+        match convert_json_yaml(&self.input, self.options.direction, self.options.indent) {
             Ok(text) => {
                 self.error = None;
                 self.output = text;
@@ -52,33 +72,21 @@ impl JsonYamlView {
 impl ToolView for JsonYamlView {
     fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            for (label, value) in [
-                (ui::t("json_yaml.json_to_yaml"), Conversion::JsonToYaml),
-                (ui::t("json_yaml.yaml_to_json"), Conversion::YamlToJson),
-            ] {
-                if ui::toggle(ui, self.direction == value, label).clicked() {
-                    self.direction = value;
-                    self.indent = coerce_json_yaml_indent(self.direction, self.indent);
-                    self.reconvert();
+            let options_changed = self.options.update(|opts| {
+                for (label, value) in [
+                    ("JSON 转 YAML", Conversion::JsonToYaml),
+                    ("YAML 转 JSON", Conversion::YamlToJson),
+                ] {
+                    if ui::toggle(ui, opts.direction == value, label).clicked() {
+                        opts.direction = value;
+                        opts.normalize();
+                    }
                 }
-            }
-            let indent_choices: &[(&str, Indentation)] = match self.direction {
-                Conversion::JsonToYaml => &[
-                    (ui::t("common.two_spaces"), Indentation::TwoSpaces),
-                    (ui::t("common.four_spaces"), Indentation::FourSpaces),
-                ],
-                Conversion::YamlToJson => &[
-                    (ui::t("common.two_spaces"), Indentation::TwoSpaces),
-                    (ui::t("common.four_spaces"), Indentation::FourSpaces),
-                    (ui::t("common.one_tab"), Indentation::OneTab),
-                    (ui::t("common.minified"), Indentation::Minified),
-                ],
-            };
-            for (label, value) in indent_choices {
-                if ui::toggle(ui, self.indent == *value, label).clicked() {
-                    self.indent = *value;
-                    self.reconvert();
-                }
+                let allowed = opts.allowed_indents();
+                Indentation::selector(ui, &mut opts.indent, allowed);
+            });
+            if options_changed {
+                self.reconvert();
             }
             ui::copy_button(ui, self.error.is_none().then_some(self.output.as_str()));
         });
@@ -89,7 +97,7 @@ impl ToolView for JsonYamlView {
             |ui| {
                 input_changed = ui::labeled_code(
                     ui,
-                    ui::t("common.input"),
+                    ui::LABEL_INPUT,
                     "json-yaml-in",
                     &mut self.input,
                     "粘贴 JSON 或 YAML",
@@ -99,7 +107,7 @@ impl ToolView for JsonYamlView {
             |ui| {
                 ui::labeled_code(
                     ui,
-                    ui::t("common.output"),
+                    ui::LABEL_OUTPUT,
                     "json-yaml-out",
                     &mut self.output,
                     "转换结果",
@@ -113,65 +121,24 @@ impl ToolView for JsonYamlView {
     }
 
     fn on_data_received(&mut self, payload: &str) {
-        if looks_like_json(payload) {
-            self.direction = Conversion::JsonToYaml;
-        } else if looks_like_yaml(payload) {
-            self.direction = Conversion::YamlToJson;
-        }
-        self.indent = coerce_json_yaml_indent(self.direction, self.indent);
+        self.options.update(|opts| {
+            if looks_like_json(payload) {
+                opts.direction = Conversion::JsonToYaml;
+            } else if looks_like_yaml(payload) {
+                opts.direction = Conversion::YamlToJson;
+            }
+        });
         self.input = payload.to_string();
         self.reconvert();
     }
 
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        Some((
-            ID.to_string(),
-            serde_json::json!({
-                "direction": direction_to_settings(self.direction),
-                "indent": indent_to_settings(self.indent),
-            }),
-        ))
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
+        self.options.take_dirty()
     }
 
     fn restore_options(&mut self, value: &serde_json::Value) {
-        self.direction = direction_from_settings(value.get("direction").and_then(|v| v.as_str()));
-        self.indent = indent_from_settings(value.get("indent").and_then(|v| v.as_str()));
-        self.indent = coerce_json_yaml_indent(self.direction, self.indent);
+        self.options.restore(value);
         self.reconvert();
-    }
-}
-
-fn direction_to_settings(direction: Conversion) -> &'static str {
-    match direction {
-        Conversion::JsonToYaml => "json_to_yaml",
-        Conversion::YamlToJson => "yaml_to_json",
-    }
-}
-
-fn direction_from_settings(value: Option<&str>) -> Conversion {
-    match value {
-        Some("json_to_yaml") => Conversion::JsonToYaml,
-        Some("yaml_to_json") => Conversion::YamlToJson,
-        _ => DEFAULT_DIRECTION,
-    }
-}
-
-fn indent_to_settings(indent: Indentation) -> &'static str {
-    match indent {
-        Indentation::TwoSpaces => "two_spaces",
-        Indentation::FourSpaces => "four_spaces",
-        Indentation::OneTab => "one_tab",
-        Indentation::Minified => "minified",
-    }
-}
-
-fn indent_from_settings(value: Option<&str>) -> Indentation {
-    match value {
-        Some("two_spaces") => Indentation::TwoSpaces,
-        Some("four_spaces") => Indentation::FourSpaces,
-        Some("one_tab") => Indentation::OneTab,
-        Some("minified") => Indentation::Minified,
-        _ => DEFAULT_INDENT,
     }
 }
 
@@ -181,38 +148,19 @@ mod tests {
     use crate::slot::ToolView;
 
     #[test]
-    fn persistable_options_are_direction_and_indent_only() {
-        let mut view = JsonYamlView::new();
-        view.direction = Conversion::YamlToJson;
-        view.indent = Indentation::Minified;
-        view.input = "a: 1".into();
-        view.output = r#"{"a":1}"#.into();
-        let (id, value) = view.persistable_options().unwrap();
-        assert_eq!(id, ID);
-        assert_eq!(value["direction"], "yaml_to_json");
-        assert_eq!(value["indent"], "minified");
-        assert!(value.get("input").is_none());
-        assert!(value.get("output").is_none());
-        assert!(!value.to_string().contains("a: 1"));
-    }
-
-    #[test]
-    fn restore_yaml_to_json_minified_then_converts() {
+    fn restore_legacy_direction_and_indent_then_converts() {
         let mut view = JsonYamlView::new();
         view.restore_options(&serde_json::json!({
             "direction": "yaml_to_json",
             "indent": "minified"
         }));
-        assert_eq!(view.direction, Conversion::YamlToJson);
-        assert_eq!(view.indent, Indentation::Minified);
+        assert!(view.take_dirty_options().is_none());
+        assert_eq!(view.options.direction, Conversion::YamlToJson);
+        assert_eq!(view.options.indent, Indentation::Minified);
         view.input = "a:\n  b: 1".into();
         view.reconvert();
         assert_eq!(view.output, r#"{"a":{"b":1}}"#);
-    }
 
-    #[test]
-    fn restore_json_to_yaml_four_spaces_then_converts() {
-        let mut view = JsonYamlView::new();
         view.restore_options(&serde_json::json!({
             "direction": "json_to_yaml",
             "indent": "four_spaces"
@@ -224,16 +172,53 @@ mod tests {
     }
 
     #[test]
-    fn json_to_yaml_illegal_indent_coerced_to_two_spaces() {
+    fn json_to_yaml_coerces_illegal_indent_and_hides_unsupported_buttons() {
         let mut view = JsonYamlView::new();
         view.restore_options(&serde_json::json!({
             "direction": "json_to_yaml",
             "indent": "minified"
         }));
-        assert_eq!(view.direction, Conversion::JsonToYaml);
-        assert_eq!(view.indent, Indentation::TwoSpaces);
-        view.restore_options(&serde_json::json!({}));
-        assert_eq!(view.direction, Conversion::JsonToYaml);
-        assert_eq!(view.indent, Indentation::TwoSpaces);
+        assert_eq!(view.options.direction, Conversion::JsonToYaml);
+        assert_eq!(view.options.indent, Indentation::TwoSpaces);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            view.ui(ui);
+        });
+        out.textures_delta.clear();
+        let labels: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.iter().any(|l| l == "2 个空格"));
+        assert!(labels.iter().any(|l| l == "4 个空格"));
+        assert!(!labels.iter().any(|l| l == "1 个制表符"));
+        assert!(!labels.iter().any(|l| l == "压缩"));
+    }
+
+    #[test]
+    fn dirty_options_emit_direction_and_indent_only() {
+        let mut view = JsonYamlView::new();
+        assert!(view.take_dirty_options().is_none());
+        view.input = "a: 1".into();
+        view.output = r#"{"a":1}"#.into();
+        assert!(view.options.update(|opts| {
+            opts.direction = Conversion::YamlToJson;
+            opts.indent = Indentation::Minified;
+        }));
+        let value = view.take_dirty_options().expect("dirty options exported");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "direction": "yaml_to_json",
+                "indent": "minified",
+            })
+        );
+        assert!(!value.to_string().contains("a: 1"));
+        assert!(view.take_dirty_options().is_none());
     }
 }

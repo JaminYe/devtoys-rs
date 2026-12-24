@@ -1,30 +1,16 @@
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Serialized as PascalCase (`"One"` | `"Four"` | `"Seven"`) to match legacy settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UuidVersion {
     One,
+    #[default]
     Four,
     Seven,
 }
 
 impl UuidVersion {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "One" => Some(Self::One),
-            "Four" => Some(Self::Four),
-            "Seven" => Some(Self::Seven),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::One => "One",
-            Self::Four => "Four",
-            Self::Seven => "Seven",
-        }
-    }
-
     pub fn nibble(self) -> char {
         match self {
             Self::One => '1',

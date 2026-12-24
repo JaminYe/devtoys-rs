@@ -56,24 +56,24 @@ impl ToolView for JsonPathView {
                 |ui| {
                     json_changed = ui::labeled_code(
                         ui,
-                        ui::t("common.input"),
+                        ui::LABEL_INPUT,
                         "jsonpath-json",
                         &mut self.json,
-                        ui::t("common.paste"),
+                        ui::LABEL_PASTE,
                         true,
                     );
                 },
                 |ui| {
                     ui.vertical(|ui| {
-                        ui.label(ui::t("jsonpath.expression"));
+                        ui.label("JSONPath 表达式");
                         path_changed =
                             ui::singleline(ui, "jsonpath-path", &mut self.path, "$.path");
-                        ui.label(ui::t("common.output"));
+                        ui.label(ui::LABEL_OUTPUT);
                         ui::fill_code(
                             ui,
                             "jsonpath-out",
                             &mut self.output,
-                            ui::t("common.output"),
+                            ui::LABEL_OUTPUT,
                             false,
                         );
                     });
@@ -103,20 +103,15 @@ mod tests {
     use crate::slot::ToolView;
 
     #[test]
-    fn persistable_options_are_none() {
+    fn take_dirty_options_are_none() {
         let mut view = JsonPathView::new();
         view.json = r#"{"a":1}"#.into();
         view.path = "$.a".into();
         view.output = "1".into();
-        assert!(view.persistable_options().is_none());
+        assert!(view.take_dirty_options().is_none());
         view.restore_options(&serde_json::json!({ "path": "$.stolen", "json": "{}" }));
         assert_eq!(view.json, r#"{"a":1}"#);
         assert_eq!(view.path, "$.a");
-        assert!(view.persistable_options().is_none());
-    }
-
-    #[test]
-    fn test_i18n_keys() {
-        assert_eq!(devtoys_api::t("jsonpath.expression"), "JSONPath 表达式");
+        assert!(view.take_dirty_options().is_none());
     }
 }

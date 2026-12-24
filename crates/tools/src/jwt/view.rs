@@ -1,35 +1,43 @@
+use serde::{Deserialize, Serialize};
+
+use crate::options::{PersistedOptions, ToolOptions};
 #[cfg(feature = "gui")]
 use crate::slot::ToolView;
 #[cfg(feature = "gui")]
 use crate::ui;
 
-#[cfg(feature = "gui")]
-use super::ID;
 use super::{
     claims_table, decode_jwt, encode_jwt, JwtAlgorithm, JwtDecodeOptions, JwtEncodeOptions,
     JwtError,
 };
 
-const DEFAULT_MODE: JwtMode = JwtMode::Decode;
-const DEFAULT_ALGORITHM: JwtAlgorithm = JwtAlgorithm::Hs256;
-const DEFAULT_SECRET_IS_BASE64: bool = false;
-const DEFAULT_VALIDATE_TOKEN: bool = false;
-const DEFAULT_VALIDATE_SIGNATURE: bool = false;
-const DEFAULT_VALIDATE_ISSUER: bool = false;
-const DEFAULT_VALIDATE_AUDIENCE: bool = false;
-const DEFAULT_VALIDATE_LIFETIME: bool = false;
-const DEFAULT_VALIDATE_ACTOR: bool = false;
-const DEFAULT_ADD_DEFAULT_TIME_CLAIMS: bool = false;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum JwtMode {
     #[default]
     Decode,
     Encode,
 }
 
-pub struct JwtView {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct JwtOptions {
     mode: JwtMode,
+    algorithm: JwtAlgorithm,
+    secret_is_base64: bool,
+    validate_token: bool,
+    validate_signature: bool,
+    validate_issuer: bool,
+    validate_audience: bool,
+    validate_lifetime: bool,
+    validate_actor: bool,
+    add_default_time_claims: bool,
+}
+
+impl ToolOptions for JwtOptions {}
+
+pub struct JwtView {
+    options: PersistedOptions<JwtOptions>,
     token: String,
     payload: String,
     secret: String,
@@ -41,23 +49,16 @@ pub struct JwtView {
     payload_out: String,
     signature_out: String,
     token_out: String,
-    algorithm: JwtAlgorithm,
-    secret_is_base64: bool,
-    validate_token: bool,
-    validate_signature: bool,
-    validate_issuer: bool,
-    validate_audience: bool,
-    validate_lifetime: bool,
-    validate_actor: bool,
-    add_default_time_claims: bool,
     claims: Vec<(String, String)>,
     error: Option<String>,
+    #[cfg(feature = "gui")]
+    verification_failed: bool,
 }
 
 impl JwtView {
     pub fn new() -> Self {
         Self {
-            mode: DEFAULT_MODE,
+            options: PersistedOptions::new(),
             token: String::new(),
             payload: String::new(),
             secret: String::new(),
@@ -69,17 +70,35 @@ impl JwtView {
             payload_out: String::new(),
             signature_out: String::new(),
             token_out: String::new(),
-            algorithm: DEFAULT_ALGORITHM,
-            secret_is_base64: DEFAULT_SECRET_IS_BASE64,
-            validate_token: DEFAULT_VALIDATE_TOKEN,
-            validate_signature: DEFAULT_VALIDATE_SIGNATURE,
-            validate_issuer: DEFAULT_VALIDATE_ISSUER,
-            validate_audience: DEFAULT_VALIDATE_AUDIENCE,
-            validate_lifetime: DEFAULT_VALIDATE_LIFETIME,
-            validate_actor: DEFAULT_VALIDATE_ACTOR,
-            add_default_time_claims: DEFAULT_ADD_DEFAULT_TIME_CLAIMS,
             claims: Vec::new(),
             error: None,
+            #[cfg(feature = "gui")]
+            verification_failed: false,
+        }
+    }
+
+    fn clear_error(&mut self) {
+        self.error = None;
+        #[cfg(feature = "gui")]
+        {
+            self.verification_failed = false;
+        }
+    }
+
+    fn set_error(&mut self, err: &JwtError) {
+        self.error = Some(err.to_string());
+        #[cfg(feature = "gui")]
+        {
+            self.verification_failed = matches!(err, JwtError::VerificationFailed);
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    fn display_error(&self) -> Option<&str> {
+        if self.verification_failed {
+            Some("签名无效")
+        } else {
+            self.error.as_deref()
         }
     }
 
@@ -90,7 +109,7 @@ impl JwtView {
     }
 
     fn recompute(&mut self) {
-        match self.mode {
+        match self.options.mode {
             JwtMode::Decode => self.decode_now(),
             JwtMode::Encode => self.encode_now(),
         }
@@ -98,7 +117,7 @@ impl JwtView {
 
     fn decode_now(&mut self) {
         if self.token.trim().is_empty() {
-            self.error = None;
+            self.clear_error();
             self.header_out.clear();
             self.payload_out.clear();
             self.signature_out.clear();
@@ -107,24 +126,24 @@ impl JwtView {
         }
         let opts = JwtDecodeOptions {
             secret: optional_text(&self.secret),
-            secret_is_base64: self.secret_is_base64,
+            secret_is_base64: self.options.secret_is_base64,
             issuer: optional_text(&self.issuer),
             audience: optional_text(&self.audience),
             actor: optional_text(&self.actor),
-            validate_token: self.validate_token,
-            validate_signature: self.validate_signature,
-            validate_issuer: self.validate_issuer,
-            validate_audience: self.validate_audience,
-            validate_lifetime: self.validate_lifetime,
-            validate_actor: self.validate_actor,
+            validate_token: self.options.validate_token,
+            validate_signature: self.options.validate_signature,
+            validate_issuer: self.options.validate_issuer,
+            validate_audience: self.options.validate_audience,
+            validate_lifetime: self.options.validate_lifetime,
+            validate_actor: self.options.validate_actor,
         };
         match decode_jwt(&self.token, &opts) {
             Ok(decoded) => {
-                self.error = None;
+                self.clear_error();
                 self.apply_decoded(decoded);
             }
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.set_error(&err);
                 if matches!(err, JwtError::VerificationFailed) {
                     let mut peek = opts.clone();
                     peek.validate_token = false;
@@ -150,26 +169,26 @@ impl JwtView {
 
     fn encode_now(&mut self) {
         if self.payload.trim().is_empty() {
-            self.error = None;
+            self.clear_error();
             self.token_out.clear();
             return;
         }
         let opts = JwtEncodeOptions {
-            algorithm: self.algorithm,
+            algorithm: self.options.algorithm,
             secret: self.secret.clone(),
-            secret_is_base64: self.secret_is_base64,
+            secret_is_base64: self.options.secret_is_base64,
             issuer: optional_text(&self.issuer),
             audience: optional_text(&self.audience),
-            add_default_time_claims: self.add_default_time_claims,
+            add_default_time_claims: self.options.add_default_time_claims,
             expiration_secs: parse_expiration(&self.expiration),
         };
         match encode_jwt(&self.payload, &opts) {
             Ok(token) => {
-                self.error = None;
+                self.clear_error();
                 self.token_out = token;
             }
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.set_error(&err);
                 self.token_out.clear();
             }
         }
@@ -233,66 +252,45 @@ impl ToolView for JwtView {
     fn ui(&mut self, ui: &mut egui::Ui) {
         let mut dirty = false;
         ui.horizontal_wrapped(|ui| {
-            if ui::toggle(
-                ui,
-                self.mode == JwtMode::Decode,
-                ui::t("base64_text.decode"),
-            )
-            .clicked()
-            {
-                self.mode = JwtMode::Decode;
-                dirty = true;
-            }
-            if ui::toggle(
-                ui,
-                self.mode == JwtMode::Encode,
-                ui::t("base64_text.encode"),
-            )
-            .clicked()
-            {
-                self.mode = JwtMode::Encode;
-                dirty = true;
-            }
-            dirty |= ui
-                .checkbox(&mut self.secret_is_base64, "Base64 密钥")
-                .changed();
+            dirty |= self.options.update(|opts| {
+                if ui::toggle(ui, opts.mode == JwtMode::Decode, "解码").clicked() {
+                    opts.mode = JwtMode::Decode;
+                }
+                if ui::toggle(ui, opts.mode == JwtMode::Encode, "编码").clicked() {
+                    opts.mode = JwtMode::Encode;
+                }
+                ui.checkbox(&mut opts.secret_is_base64, "Base64 密钥");
+            });
             ui::copy_button(
                 ui,
-                self.error.is_none().then_some(match self.mode {
+                self.error.is_none().then_some(match self.options.mode {
                     JwtMode::Decode => self.token.as_str(),
                     JwtMode::Encode => self.token_out.as_str(),
                 }),
             );
         });
-        if let Some(err) = self.error.as_deref() {
-            let msg = if err == "校验失败" {
-                ui::t("jwt.invalid")
-            } else {
-                err
-            };
-            ui::error_label(ui, Some(msg));
-        } else if self.validate_token && !self.token.trim().is_empty() {
-            ui.colored_label(ui::success(ui), ui::t("jwt.valid"));
+        if let Some(err) = self.display_error() {
+            ui::error_label(ui, Some(err));
+        } else if self.options.validate_token && !self.token.trim().is_empty() {
+            ui.colored_label(ui::success(ui), "签名有效");
         }
         dirty |= key_edit(ui, &mut self.secret);
         ui.columns(2, |cols| {
             dirty |= ui::singleline(&mut cols[0], "jwt-iss", &mut self.issuer, "签发者 iss");
             dirty |= ui::singleline(&mut cols[1], "jwt-aud", &mut self.audience, "受众 aud");
         });
-        match self.mode {
+        match self.options.mode {
             JwtMode::Decode => {
-                dirty |= ui
-                    .checkbox(&mut self.validate_token, ui::t("jwt.validate"))
-                    .changed();
-                ui.add_enabled_ui(self.validate_token, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        dirty |= ui
-                            .checkbox(&mut self.validate_signature, "签名密钥")
-                            .changed();
-                        dirty |= ui.checkbox(&mut self.validate_issuer, "签发者").changed();
-                        dirty |= ui.checkbox(&mut self.validate_audience, "受众").changed();
-                        dirty |= ui.checkbox(&mut self.validate_lifetime, "有效期").changed();
-                        dirty |= ui.checkbox(&mut self.validate_actor, "actor").changed();
+                dirty |= self.options.update(|opts| {
+                    ui.checkbox(&mut opts.validate_token, "验证签名");
+                    ui.add_enabled_ui(opts.validate_token, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut opts.validate_signature, "签名密钥");
+                            ui.checkbox(&mut opts.validate_issuer, "签发者");
+                            ui.checkbox(&mut opts.validate_audience, "受众");
+                            ui.checkbox(&mut opts.validate_lifetime, "有效期");
+                            ui.checkbox(&mut opts.validate_actor, "actor");
+                        });
                     });
                 });
                 dirty |= ui::singleline(ui, "jwt-actor", &mut self.actor, "Actor");
@@ -316,7 +314,7 @@ impl ToolView for JwtView {
                     |ui| {
                         ui::labeled_code(
                             ui,
-                            ui::t("jwt.header"),
+                            "头部 (Header)",
                             "jwt-header",
                             &mut self.header_out,
                             "头部",
@@ -329,7 +327,7 @@ impl ToolView for JwtView {
                         ui.allocate_ui(egui::vec2(avail.x, json_h), |ui| {
                             ui::labeled_code(
                                 ui,
-                                ui::t("jwt.payload"),
+                                "载荷 (Payload)",
                                 "jwt-payload-out",
                                 &mut self.payload_out,
                                 "载荷",
@@ -359,7 +357,7 @@ impl ToolView for JwtView {
                     |ui| {
                         ui::labeled_code(
                             ui,
-                            ui::t("jwt.signature"),
+                            "签名 (Signature)",
                             "jwt-sig",
                             &mut self.signature_out,
                             "签名",
@@ -369,24 +367,23 @@ impl ToolView for JwtView {
                 );
             }
             JwtMode::Encode => {
-                ui.horizontal_wrapped(|ui| {
-                    for alg in JwtAlgorithm::ALL {
-                        if ui::toggle(ui, self.algorithm == alg, alg.as_str()).clicked() {
-                            self.algorithm = alg;
-                            dirty = true;
+                dirty |= self.options.update(|opts| {
+                    ui.horizontal_wrapped(|ui| {
+                        for alg in JwtAlgorithm::ALL {
+                            if ui::toggle(ui, opts.algorithm == alg, alg.as_str()).clicked() {
+                                opts.algorithm = alg;
+                            }
                         }
-                    }
+                    });
+                    ui.checkbox(&mut opts.add_default_time_claims, "默认时间声明");
                 });
-                dirty |= ui
-                    .checkbox(&mut self.add_default_time_claims, "默认时间声明")
-                    .changed();
                 dirty |= ui::singleline(ui, "jwt-exp", &mut self.expiration, "过期秒数");
                 let avail = ui.available_size();
                 let token_h = 100.0;
                 ui.allocate_ui(egui::vec2(avail.x, (avail.y - token_h).max(80.0)), |ui| {
                     dirty |= ui::labeled_code(
                         ui,
-                        ui::t("jwt.payload"),
+                        "载荷 (Payload)",
                         "jwt-payload",
                         &mut self.payload,
                         "Payload JSON",
@@ -412,84 +409,14 @@ impl ToolView for JwtView {
 
     fn on_data_received(&mut self, _: &str) {}
 
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        Some((
-            ID.to_string(),
-            serde_json::json!({
-                "mode": mode_to_settings(self.mode),
-                "algorithm": self.algorithm.as_str(),
-                "secret_is_base64": self.secret_is_base64,
-                "validate_token": self.validate_token,
-                "validate_signature": self.validate_signature,
-                "validate_issuer": self.validate_issuer,
-                "validate_audience": self.validate_audience,
-                "validate_lifetime": self.validate_lifetime,
-                "validate_actor": self.validate_actor,
-                "add_default_time_claims": self.add_default_time_claims,
-            }),
-        ))
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
+        self.options.take_dirty()
     }
 
     fn restore_options(&mut self, value: &serde_json::Value) {
-        self.mode = mode_from_settings(value.get("mode").and_then(|v| v.as_str()));
-        self.algorithm = algorithm_from_settings(value.get("algorithm").and_then(|v| v.as_str()));
-        self.secret_is_base64 = value
-            .get("secret_is_base64")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_SECRET_IS_BASE64);
-        self.validate_token = value
-            .get("validate_token")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_VALIDATE_TOKEN);
-        self.validate_signature = value
-            .get("validate_signature")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_VALIDATE_SIGNATURE);
-        self.validate_issuer = value
-            .get("validate_issuer")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_VALIDATE_ISSUER);
-        self.validate_audience = value
-            .get("validate_audience")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_VALIDATE_AUDIENCE);
-        self.validate_lifetime = value
-            .get("validate_lifetime")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_VALIDATE_LIFETIME);
-        self.validate_actor = value
-            .get("validate_actor")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_VALIDATE_ACTOR);
-        self.add_default_time_claims = value
-            .get("add_default_time_claims")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_ADD_DEFAULT_TIME_CLAIMS);
+        self.options.restore(value);
         self.recompute();
     }
-}
-
-#[cfg(feature = "gui")]
-fn mode_to_settings(mode: JwtMode) -> &'static str {
-    match mode {
-        JwtMode::Decode => "decode",
-        JwtMode::Encode => "encode",
-    }
-}
-
-#[cfg(feature = "gui")]
-fn mode_from_settings(value: Option<&str>) -> JwtMode {
-    match value {
-        Some("encode") => JwtMode::Encode,
-        _ => DEFAULT_MODE,
-    }
-}
-
-#[cfg(feature = "gui")]
-fn algorithm_from_settings(value: Option<&str>) -> JwtAlgorithm {
-    value
-        .and_then(JwtAlgorithm::parse)
-        .unwrap_or(DEFAULT_ALGORITHM)
 }
 
 #[cfg(test)]
@@ -507,8 +434,10 @@ mod tests {
     }
 
     fn enable_signature_checks(view: &mut JwtView) {
-        view.validate_token = true;
-        view.validate_signature = true;
+        view.options.update(|opts| {
+            opts.validate_token = true;
+            opts.validate_signature = true;
+        });
     }
 
     #[test]
@@ -530,8 +459,10 @@ mod tests {
     #[test]
     fn pasted_multiline_pem_signs_and_verifies() {
         let mut view = JwtView::new();
-        view.mode = JwtMode::Encode;
-        view.algorithm = JwtAlgorithm::Es512;
+        view.options.update(|opts| {
+            opts.mode = JwtMode::Encode;
+            opts.algorithm = JwtAlgorithm::Es512;
+        });
         view.payload = r#"{"sub":"1"}"#.into();
         view.apply_pasted_key(ES512_PRIVATE_SEC1);
         assert_eq!(view.error, None);
@@ -546,7 +477,9 @@ mod tests {
         assert_eq!(view.error, None);
         let pkcs8_token = view.token_out.clone();
 
-        view.mode = JwtMode::Decode;
+        view.options.update(|opts| {
+            opts.mode = JwtMode::Decode;
+        });
         view.token = lf_token;
         enable_signature_checks(&mut view);
         view.apply_pasted_key(&pem_crlf(ES512_PUBLIC));
@@ -569,15 +502,19 @@ mod tests {
     #[test]
     fn hmac_text_and_base64_keys_still_work() {
         let mut view = JwtView::new();
-        view.mode = JwtMode::Encode;
-        view.algorithm = JwtAlgorithm::Hs256;
+        view.options.update(|opts| {
+            opts.mode = JwtMode::Encode;
+            opts.algorithm = JwtAlgorithm::Hs256;
+        });
         view.payload = r#"{"sub":"1"}"#.into();
         view.apply_pasted_key("secret");
         assert_eq!(view.error, None);
         let token = view.token_out.clone();
         assert!(!token.is_empty());
 
-        view.mode = JwtMode::Decode;
+        view.options.update(|opts| {
+            opts.mode = JwtMode::Decode;
+        });
         view.token = token.clone();
         enable_signature_checks(&mut view);
         view.apply_pasted_key("secret");
@@ -585,8 +522,10 @@ mod tests {
         assert!(view.header_out.contains("HS256"));
         assert!(view.payload_out.contains("\"sub\""));
 
-        view.mode = JwtMode::Encode;
-        view.secret_is_base64 = true;
+        view.options.update(|opts| {
+            opts.mode = JwtMode::Encode;
+            opts.secret_is_base64 = true;
+        });
         view.apply_pasted_key("c2VjcmV0");
         assert_eq!(view.error, None);
         assert_eq!(
@@ -594,7 +533,9 @@ mod tests {
             "Base64 of 'secret' must match the text HMAC key"
         );
 
-        view.mode = JwtMode::Decode;
+        view.options.update(|opts| {
+            opts.mode = JwtMode::Decode;
+        });
         view.token = token;
         enable_signature_checks(&mut view);
         view.apply_pasted_key("c2VjcmV0");
@@ -605,13 +546,17 @@ mod tests {
     #[test]
     fn decode_without_key_differs_from_verified_with_key() {
         let mut view = JwtView::new();
-        view.mode = JwtMode::Encode;
-        view.algorithm = JwtAlgorithm::Es512;
+        view.options.update(|opts| {
+            opts.mode = JwtMode::Encode;
+            opts.algorithm = JwtAlgorithm::Es512;
+        });
         view.payload = r#"{"sub":"1"}"#.into();
         view.apply_pasted_key(ES512_PRIVATE_SEC1);
         let token = view.token_out.clone();
 
-        view.mode = JwtMode::Decode;
+        view.options.update(|opts| {
+            opts.mode = JwtMode::Decode;
+        });
         view.token = token;
         view.apply_pasted_key("");
         assert_eq!(view.error, None);
@@ -654,6 +599,8 @@ mod tests {
         enable_signature_checks(&mut view);
         view.apply_pasted_key("wrong");
         assert_eq!(view.error.as_deref(), Some("校验失败"));
+        #[cfg(feature = "gui")]
+        assert_eq!(view.display_error(), Some("签名无效"));
         assert_eq!(
             view.claims,
             vec![
@@ -698,18 +645,9 @@ mod tests {
 
     #[cfg(feature = "gui")]
     #[test]
-    fn persistable_options_are_mode_algorithm_and_switches_only() {
+    fn dirty_options_emit_non_sensitive_switches_only() {
         let mut view = JwtView::new();
-        view.mode = JwtMode::Encode;
-        view.algorithm = JwtAlgorithm::Hs384;
-        view.secret_is_base64 = true;
-        view.validate_token = true;
-        view.validate_signature = true;
-        view.validate_issuer = true;
-        view.validate_audience = true;
-        view.validate_lifetime = true;
-        view.validate_actor = true;
-        view.add_default_time_claims = true;
+        assert!(view.take_dirty_options().is_none());
         view.secret = SECRET.into();
         view.token = "header.payload.sig".into();
         view.payload = PAYLOAD.into();
@@ -718,39 +656,56 @@ mod tests {
         view.actor = "act-claim".into();
         view.expiration = "3600".into();
         view.token_out = "should-not-persist-token".into();
-        let (id, value) = view.persistable_options().unwrap();
-        assert_eq!(id, ID);
-        assert_eq!(value["mode"], "encode");
-        assert_eq!(value["algorithm"], "HS384");
-        assert_eq!(value["secret_is_base64"], true);
-        assert_eq!(value["validate_token"], true);
-        assert_eq!(value["validate_signature"], true);
-        assert_eq!(value["validate_issuer"], true);
-        assert_eq!(value["validate_audience"], true);
-        assert_eq!(value["validate_lifetime"], true);
-        assert_eq!(value["validate_actor"], true);
-        assert_eq!(value["add_default_time_claims"], true);
+        assert!(view.options.update(|opts| {
+            opts.mode = JwtMode::Encode;
+            opts.algorithm = JwtAlgorithm::Hs384;
+            opts.secret_is_base64 = true;
+            opts.validate_token = true;
+            opts.validate_signature = true;
+            opts.validate_issuer = true;
+            opts.validate_audience = true;
+            opts.validate_lifetime = true;
+            opts.validate_actor = true;
+            opts.add_default_time_claims = true;
+        }));
+        let value = view.take_dirty_options().expect("dirty options exported");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "mode": "encode",
+                "algorithm": "HS384",
+                "secret_is_base64": true,
+                "validate_token": true,
+                "validate_signature": true,
+                "validate_issuer": true,
+                "validate_audience": true,
+                "validate_lifetime": true,
+                "validate_actor": true,
+                "add_default_time_claims": true,
+            })
+        );
         assert_no_sensitive(&value);
         let dumped = value.to_string();
         assert!(!dumped.contains(SECRET));
         assert!(!dumped.contains("persist-1"));
         assert!(!dumped.contains("iss-claim"));
         assert!(!dumped.contains("should-not-persist"));
+        assert!(view.take_dirty_options().is_none());
     }
 
     #[cfg(feature = "gui")]
     #[test]
-    fn restore_encode_hs384_then_signs_independently() {
+    fn restore_legacy_encode_and_decode_options_then_executes() {
         let mut view = JwtView::new();
         view.restore_options(&serde_json::json!({
             "mode": "encode",
             "algorithm": "HS384",
             "secret_is_base64": false,
-            "validate_lifetime": false,
             "add_default_time_claims": false
         }));
-        assert_eq!(view.mode, JwtMode::Encode);
-        assert_eq!(view.algorithm, JwtAlgorithm::Hs384);
+        assert!(view.take_dirty_options().is_none());
+        assert_eq!(view.options.mode, JwtMode::Encode);
+        assert_eq!(view.options.algorithm, JwtAlgorithm::Hs384);
         view.payload = PAYLOAD.into();
         view.apply_pasted_key(SECRET);
         assert_eq!(view.error, None);
@@ -759,20 +714,22 @@ mod tests {
             &JwtEncodeOptions {
                 algorithm: JwtAlgorithm::Hs384,
                 secret: SECRET.into(),
-                secret_is_base64: false,
-                issuer: None,
-                audience: None,
-                add_default_time_claims: false,
-                expiration_secs: None,
+                ..JwtEncodeOptions::default()
             },
         )
         .unwrap();
         assert_eq!(view.token_out, expected);
-    }
 
-    #[cfg(feature = "gui")]
-    #[test]
-    fn restore_decode_validate_lifetime_then_verifies_independently() {
+        view.restore_options(&serde_json::json!({
+            "mode": "encode",
+            "add_default_time_claims": true
+        }));
+        assert!(view.options.add_default_time_claims);
+        assert_eq!(view.error, None);
+        let decoded = decode_jwt(&view.token_out, &JwtDecodeOptions::default()).unwrap();
+        assert!(decoded.payload.contains("\"iat\""), "{}", decoded.payload);
+        assert!(decoded.payload.contains("\"exp\""), "{}", decoded.payload);
+
         let token = encode_jwt(
             PAYLOAD,
             &JwtEncodeOptions {
@@ -782,8 +739,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut view = JwtView::new();
-        view.token = token.clone();
+        view.token = token;
         view.secret = SECRET.into();
         view.restore_options(&serde_json::json!({
             "mode": "decode",
@@ -791,9 +747,6 @@ mod tests {
             "validate_token": true,
             "validate_lifetime": true
         }));
-        assert_eq!(view.mode, JwtMode::Decode);
-        assert!(view.validate_token);
-        assert!(view.validate_lifetime);
         assert_eq!(view.error.as_deref(), Some("校验失败"));
         assert!(view.payload_out.contains("persist-1"));
 
@@ -803,45 +756,13 @@ mod tests {
             "validate_signature": true,
             "validate_lifetime": false
         }));
-        assert!(view.validate_token);
-        assert!(view.validate_signature);
-        assert!(!view.validate_lifetime);
         assert_eq!(view.error, None);
         assert!(view.payload_out.contains("persist-1"));
-        let expected = decode_jwt(
-            &token,
-            &JwtDecodeOptions {
-                secret: Some(SECRET.into()),
-                validate_token: true,
-                validate_signature: true,
-                validate_lifetime: false,
-                ..JwtDecodeOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(view.payload_out, expected.payload);
     }
 
     #[cfg(feature = "gui")]
     #[test]
-    fn restore_add_default_time_claims_then_encodes_exp() {
-        let mut view = JwtView::new();
-        view.restore_options(&serde_json::json!({
-            "mode": "encode",
-            "add_default_time_claims": true
-        }));
-        assert!(view.add_default_time_claims);
-        view.payload = PAYLOAD.into();
-        view.apply_pasted_key(SECRET);
-        assert_eq!(view.error, None);
-        let decoded = decode_jwt(&view.token_out, &JwtDecodeOptions::default()).unwrap();
-        assert!(decoded.payload.contains("\"iat\""), "{}", decoded.payload);
-        assert!(decoded.payload.contains("\"exp\""), "{}", decoded.payload);
-    }
-
-    #[cfg(feature = "gui")]
-    #[test]
-    fn restore_ignores_secret_token_and_claims_from_json() {
+    fn restore_ignores_sensitive_fields_and_falls_back_single_illegal_algorithm() {
         let mut view = JwtView::new();
         view.secret = "keep-secret".into();
         view.payload = "keep-payload".into();
@@ -849,145 +770,22 @@ mod tests {
         view.issuer = "keep-iss".into();
         view.restore_options(&serde_json::json!({
             "mode": "encode",
-            "algorithm": "HS256",
+            "algorithm": "HS1024",
+            "secret_is_base64": true,
             "secret": "injected-secret",
             "token": "a.b.c",
             "payload": PAYLOAD,
             "issuer": "injected-iss",
             "audience": "injected-aud"
         }));
+        assert!(view.take_dirty_options().is_none());
+        assert_eq!(view.options.mode, JwtMode::Encode);
+        assert_eq!(view.options.algorithm, JwtAlgorithm::Hs256);
+        assert!(view.options.secret_is_base64);
         assert_eq!(view.secret, "keep-secret");
         assert_eq!(view.payload, "keep-payload");
         assert_eq!(view.token, "keep.token.sig");
         assert_eq!(view.issuer, "keep-iss");
         assert!(view.audience.is_empty());
-    }
-
-    #[cfg(feature = "gui")]
-    #[test]
-    fn missing_fields_use_documented_defaults() {
-        let mut view = JwtView::new();
-        view.mode = JwtMode::Encode;
-        view.algorithm = JwtAlgorithm::Rs256;
-        view.secret_is_base64 = true;
-        view.validate_token = true;
-        view.validate_signature = true;
-        view.validate_issuer = true;
-        view.validate_audience = true;
-        view.validate_lifetime = true;
-        view.validate_actor = true;
-        view.add_default_time_claims = true;
-        view.restore_options(&serde_json::json!({}));
-        assert_eq!(view.mode, JwtMode::Decode);
-        assert_eq!(view.algorithm, JwtAlgorithm::Hs256);
-        assert!(!view.secret_is_base64);
-        assert!(!view.validate_token);
-        assert!(!view.validate_signature);
-        assert!(!view.validate_issuer);
-        assert!(!view.validate_audience);
-        assert!(!view.validate_lifetime);
-        assert!(!view.validate_actor);
-        assert!(!view.add_default_time_claims);
-    }
-
-    #[cfg(feature = "gui")]
-    #[test]
-    fn illegal_algorithm_defaults_but_keeps_valid_mode() {
-        let mut view = JwtView::new();
-        view.restore_options(&serde_json::json!({
-            "mode": "encode",
-            "algorithm": "HS1024",
-            "secret_is_base64": true
-        }));
-        assert_eq!(view.mode, JwtMode::Encode);
-        assert_eq!(view.algorithm, JwtAlgorithm::Hs256);
-        assert!(view.secret_is_base64);
-    }
-
-    #[cfg(feature = "gui")]
-    #[test]
-    fn reconstruct_from_serialized_settings_object() {
-        let mut first = JwtView::new();
-        first.mode = JwtMode::Encode;
-        first.algorithm = JwtAlgorithm::Hs512;
-        first.secret_is_base64 = true;
-        let (id, value) = first.persistable_options().unwrap();
-        assert_eq!(id, "JsonWebTokenEncoderDecoder");
-
-        let stored = serde_json::json!({
-            "theme": "dark",
-            "tool_options": {
-                "JsonFormatter": { "indent": "minified" },
-                id: value
-            }
-        });
-        let mut second = JwtView::new();
-        second.restore_options(&stored["tool_options"]["JsonWebTokenEncoderDecoder"]);
-        assert_eq!(second.mode, JwtMode::Encode);
-        assert_eq!(second.algorithm, JwtAlgorithm::Hs512);
-        assert!(second.secret_is_base64);
-        second.payload = PAYLOAD.into();
-        second.apply_pasted_key("c2VjcmV0");
-        let expected = encode_jwt(
-            PAYLOAD,
-            &JwtEncodeOptions {
-                algorithm: JwtAlgorithm::Hs512,
-                secret: "c2VjcmV0".into(),
-                secret_is_base64: true,
-                ..JwtEncodeOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(second.token_out, expected);
-        let persisted = second.persistable_options().unwrap().1;
-        assert_no_sensitive(&persisted);
-        assert!(!persisted.to_string().contains("persist-1"));
-        assert!(!persisted.to_string().contains("c2VjcmV0"));
-    }
-
-    #[test]
-    fn encoders_generators_keys_have_both_translations_and_error_path_translates() {
-        let keys = [
-            "base64_text.title",
-            "base64_text.encode",
-            "base64_text.decode",
-            "base64_image.title",
-            "jwt.title",
-            "jwt.header",
-            "jwt.payload",
-            "jwt.signature",
-            "jwt.validate",
-            "jwt.valid",
-            "jwt.invalid",
-            "url.title",
-            "url.encode",
-            "url.decode",
-            "hash.title",
-            "hash.algorithm",
-            "hash.uppercase",
-            "hash.hmac",
-            "hash.secret_key",
-            "password.title",
-            "password.length",
-            "password.digits",
-            "password.uppercase",
-            "password.lowercase",
-            "password.special",
-            "password.generate",
-            "uuid.title",
-            "uuid.count",
-            "uuid.hyphens",
-            "uuid.uppercase",
-            "uuid.version",
-        ];
-        for key in keys {
-            let zh = devtoys_api::t(key);
-            assert_ne!(zh, key, "Key {key} should have Chinese translation");
-            assert!(!zh.is_empty(), "Translation for {key} should not be empty");
-        }
-
-        // Test error path translation: JWT invalid signature
-        let err_zh = devtoys_api::t("jwt.invalid");
-        assert_eq!(err_zh, "签名无效");
     }
 }

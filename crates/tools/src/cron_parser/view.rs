@@ -1,8 +1,13 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::options::{PersistedOptions, ToolOptions};
 use crate::slot::ToolView;
 use crate::ui;
 
 use super::{
-    parse_cron, DEFAULT_DATE_FORMAT, DEFAULT_EXPR_WITHOUT_SECONDS, DEFAULT_EXPR_WITH_SECONDS, ID,
+    parse_cron, CronParseError, DEFAULT_DATE_FORMAT, DEFAULT_EXPR_WITHOUT_SECONDS,
+    DEFAULT_EXPR_WITH_SECONDS,
 };
 
 /// Settings JSON: `include_seconds` (bool), `count` (5|10|25|50|100), `date_format` (string).
@@ -11,12 +16,41 @@ const DEFAULT_INCLUDE_SECONDS: bool = true;
 const DEFAULT_COUNT: usize = 5;
 const ALLOWED_COUNTS: [usize; 5] = [5, 10, 25, 50, 100];
 
-pub struct CronParserView {
-    expression: String,
-    date_format: String,
-    output: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct CronParserOptions {
     include_seconds: bool,
     count: usize,
+    date_format: String,
+}
+
+impl Default for CronParserOptions {
+    fn default() -> Self {
+        Self {
+            include_seconds: DEFAULT_INCLUDE_SECONDS,
+            count: DEFAULT_COUNT,
+            date_format: DEFAULT_DATE_FORMAT.to_string(),
+        }
+    }
+}
+
+impl ToolOptions for CronParserOptions {
+    fn normalize(&mut self) {
+        if !ALLOWED_COUNTS.contains(&self.count) {
+            self.count = DEFAULT_COUNT;
+        }
+        if self.date_format.trim().is_empty() {
+            self.date_format = DEFAULT_DATE_FORMAT.to_string();
+        }
+    }
+}
+
+pub struct CronParserView {
+    expression: String,
+    date_format_input: String,
+    output: String,
+    refresh_at: Option<DateTime<Utc>>,
+    options: PersistedOptions<CronParserOptions>,
     error: Option<String>,
 }
 
@@ -24,10 +58,10 @@ impl CronParserView {
     pub fn new() -> Self {
         let mut view = Self {
             expression: DEFAULT_EXPR_WITH_SECONDS.to_string(),
-            date_format: DEFAULT_DATE_FORMAT.to_string(),
+            date_format_input: DEFAULT_DATE_FORMAT.to_string(),
             output: String::new(),
-            include_seconds: true,
-            count: 5,
+            refresh_at: None,
+            options: PersistedOptions::new(),
             error: None,
         };
         view.reparse();
@@ -35,6 +69,7 @@ impl CronParserView {
     }
 
     fn reparse(&mut self) {
+        self.refresh_at = None;
         if self.expression.trim().is_empty() {
             self.error = None;
             self.output.clear();
@@ -42,16 +77,20 @@ impl CronParserView {
         }
         match parse_cron(
             &self.expression,
-            self.include_seconds,
-            self.count,
-            &self.date_format,
+            self.options.include_seconds,
+            self.options.count,
+            &self.options.date_format,
         ) {
             Ok(result) => {
                 self.error = None;
+                self.refresh_at = result.first_run;
                 self.output = result.display_text();
             }
             Err(err) => {
-                self.error = Some(err.to_string());
+                self.error = Some(match err {
+                    CronParseError::InvalidExpression => "无效的 Cron 表达式".to_string(),
+                    other => other.to_string(),
+                });
                 self.output.clear();
             }
         }
@@ -60,26 +99,26 @@ impl CronParserView {
 
 impl ToolView for CronParserView {
     fn ui(&mut self, ui: &mut egui::Ui) {
+        // A hidden tool may have missed several runs. Refresh before offering a copy.
+        if self.refresh_at.is_some_and(|next| next <= Utc::now()) {
+            self.reparse();
+        }
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .checkbox(&mut self.include_seconds, ui::t("cron.include_seconds"))
-                .changed()
-            {
-                if self.include_seconds {
-                    if self.expression.trim() == DEFAULT_EXPR_WITHOUT_SECONDS {
-                        self.expression = DEFAULT_EXPR_WITH_SECONDS.to_string();
+            let prev_include_seconds = self.options.include_seconds;
+            let options_changed = self.options.update(|opts| {
+                ui.checkbox(&mut opts.include_seconds, "包含秒字段");
+                ui.label("预览条数");
+                for (label, count) in [("5", 5), ("10", 10), ("25", 25), ("50", 50), ("100", 100)] {
+                    if ui::toggle(ui, opts.count == count, label).clicked() {
+                        opts.count = count;
                     }
-                } else if self.expression.trim() == DEFAULT_EXPR_WITH_SECONDS {
-                    self.expression = DEFAULT_EXPR_WITHOUT_SECONDS.to_string();
                 }
-                self.reparse();
+            });
+            if self.options.include_seconds != prev_include_seconds {
+                sync_default_expression(&mut self.expression, self.options.include_seconds);
             }
-            ui.label("预览条数");
-            for (label, count) in [("5", 5), ("10", 10), ("25", 25), ("50", 50), ("100", 100)] {
-                if ui::toggle(ui, self.count == count, label).clicked() {
-                    self.count = count;
-                    self.reparse();
-                }
+            if options_changed {
+                self.reparse();
             }
             ui::copy_button(ui, self.error.is_none().then_some(self.output.as_str()));
         });
@@ -88,21 +127,18 @@ impl ToolView for CronParserView {
             if ui::singleline(
                 ui,
                 "cron-date-fmt",
-                &mut self.date_format,
+                &mut self.date_format_input,
                 DEFAULT_DATE_FORMAT,
             ) {
+                let next_format = self.date_format_input.clone();
+                self.options.update(|opts| {
+                    opts.date_format = next_format;
+                });
                 self.reparse();
             }
         });
-        let err_text = self.error.as_deref().map(|e| {
-            if e == "非法 Cron 表达式" {
-                ui::t("cron.invalid_expression")
-            } else {
-                e
-            }
-        });
-        ui::error_label(ui, err_text);
-        ui.label(ui::t("cron.expression"));
+        ui::error_label(ui, self.error.as_deref());
+        ui.label("Cron 表达式");
         if ui::singleline(
             ui,
             "cron-expr",
@@ -111,47 +147,25 @@ impl ToolView for CronParserView {
         ) {
             self.reparse();
         }
-        ui.label(ui::t("common.output"));
+        ui.label(ui::LABEL_OUTPUT);
         ui::fill_code(ui, "cron-out", &mut self.output, "解析结果", false);
+        if let Some(next) = self.refresh_at {
+            ui.ctx()
+                .request_repaint_after((next - Utc::now()).to_std().unwrap_or_default());
+        }
     }
 
     fn on_data_received(&mut self, _payload: &str) {}
 
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        Some((
-            ID.to_string(),
-            serde_json::json!({
-                "include_seconds": self.include_seconds,
-                "count": self.count,
-                "date_format": self.date_format,
-            }),
-        ))
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
+        self.options.take_dirty()
     }
 
     fn restore_options(&mut self, value: &serde_json::Value) {
-        self.include_seconds = value
-            .get("include_seconds")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_INCLUDE_SECONDS);
-        self.count = count_from_settings(value.get("count").and_then(|v| v.as_u64()));
-        self.date_format =
-            date_format_from_settings(value.get("date_format").and_then(|v| v.as_str()));
-        sync_default_expression(&mut self.expression, self.include_seconds);
+        self.options.restore(value);
+        self.date_format_input = self.options.date_format.clone();
+        sync_default_expression(&mut self.expression, self.options.include_seconds);
         self.reparse();
-    }
-}
-
-fn count_from_settings(value: Option<u64>) -> usize {
-    match value {
-        Some(n) if ALLOWED_COUNTS.contains(&(n as usize)) => n as usize,
-        _ => DEFAULT_COUNT,
-    }
-}
-
-fn date_format_from_settings(value: Option<&str>) -> String {
-    match value {
-        Some(fmt) if !fmt.trim().is_empty() => fmt.to_string(),
-        _ => DEFAULT_DATE_FORMAT.to_string(),
     }
 }
 
@@ -171,36 +185,76 @@ mod tests {
     use crate::slot::ToolView;
 
     #[test]
-    fn persistable_options_are_non_content_only() {
+    fn every_second_preview_requests_a_repaint_while_idle() {
+        let ctx = egui::Context::default();
         let mut view = CronParserView::new();
-        view.include_seconds = false;
-        view.count = 25;
-        view.date_format = "yyyy".into();
-        view.expression = "0 0 * * *".into();
-        view.output = "secret-cron".into();
-        let (id, value) = view.persistable_options().unwrap();
-        assert_eq!(id, ID);
-        assert_eq!(value["include_seconds"], false);
-        assert_eq!(value["count"], 25);
-        assert_eq!(value["date_format"], "yyyy");
-        assert!(value.get("expression").is_none());
-        assert!(value.get("output").is_none());
-        let dumped = value.to_string();
-        assert!(!dumped.contains("0 0 * * *"));
-        assert!(!dumped.contains("secret-cron"));
+        let mut delay = std::time::Duration::MAX;
+        // Let the first layout and font initialization frames settle.
+        for _ in 0..4 {
+            let mut frame = ctx.run_ui(Default::default(), |ui| view.ui(ui));
+            frame.textures_delta.clear();
+            delay = frame.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(delay <= std::time::Duration::from_secs(1), "{delay:?}");
     }
 
     #[test]
-    fn restore_count_and_date_format_then_parses() {
+    fn expired_preview_refreshes_on_the_first_frame_back() {
+        let ctx = egui::Context::default();
+        let mut view = CronParserView::new();
+        view.restore_options(&serde_json::json!({"count": 10, "date_format": "HH:mm:ss"}));
+        for elapsed in [1, 60] {
+            let now = Utc::now();
+            view.refresh_at = Some(now - chrono::Duration::seconds(elapsed));
+            view.output = "过期预览".to_owned();
+            let mut frame = ctx.run_ui(Default::default(), |ui| view.ui(ui));
+            frame.textures_delta.clear();
+            assert!(view.refresh_at.is_some_and(|at| at > now));
+            let runs = view.output.split_once("下次执行：\n").unwrap().1;
+            assert_eq!(runs.lines().count(), 10);
+            assert!(runs.lines().all(|line| line.len() == 8));
+        }
+    }
+
+    #[test]
+    fn dirty_options_emit_non_content_only() {
+        let mut view = CronParserView::new();
+        assert!(view.take_dirty_options().is_none());
+        view.expression = "0 0 * * *".into();
+        view.output = "secret-cron".into();
+        assert!(view.options.update(|opts| {
+            opts.include_seconds = false;
+            opts.count = 25;
+            opts.date_format = "yyyy".into();
+        }));
+        let value = view.take_dirty_options().expect("dirty options exported");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "include_seconds": false,
+                "count": 25,
+                "date_format": "yyyy",
+            })
+        );
+        let dumped = value.to_string();
+        assert!(!dumped.contains("0 0 * * *"));
+        assert!(!dumped.contains("secret-cron"));
+        assert!(view.take_dirty_options().is_none());
+    }
+
+    #[test]
+    fn restore_legacy_options_and_normalize_illegal_values_then_parses() {
         let mut view = CronParserView::new();
         view.restore_options(&serde_json::json!({
             "include_seconds": false,
             "count": 10,
             "date_format": "yyyy"
         }));
-        assert!(!view.include_seconds);
-        assert_eq!(view.count, 10);
-        assert_eq!(view.date_format, "yyyy");
+        assert!(view.take_dirty_options().is_none());
+        assert!(!view.options.include_seconds);
+        assert_eq!(view.options.count, 10);
+        assert_eq!(view.options.date_format, "yyyy");
+        assert_eq!(view.date_format_input, "yyyy");
         assert_eq!(view.expression, DEFAULT_EXPR_WITHOUT_SECONDS);
         assert!(view.error.is_none());
         let next = view
@@ -213,22 +267,35 @@ mod tests {
         assert!(years
             .iter()
             .all(|y| y.len() == 4 && y.chars().all(|c| c.is_ascii_digit())));
+
+        // Illegal count (not in allowed list) and blank date_format normalize to defaults
+        // while preserving valid include_seconds=false.
+        view.restore_options(&serde_json::json!({
+            "include_seconds": false,
+            "count": 7,
+            "date_format": "   "
+        }));
+        assert!(view.take_dirty_options().is_none());
+        assert!(!view.options.include_seconds);
+        assert_eq!(view.options.count, 5);
+        assert_eq!(view.options.date_format, DEFAULT_DATE_FORMAT);
+        assert_eq!(view.date_format_input, DEFAULT_DATE_FORMAT);
+        assert_eq!(view.expression, DEFAULT_EXPR_WITHOUT_SECONDS);
     }
 
     #[test]
-    fn missing_and_illegal_count_use_defaults() {
+    fn invalid_expression_sets_expected_error_message() {
         let mut view = CronParserView::new();
-        view.include_seconds = false;
-        view.count = 100;
-        view.date_format = "HH:mm".into();
-        view.restore_options(&serde_json::json!({ "count": 7, "date_format": "" }));
-        assert!(view.include_seconds);
-        assert_eq!(view.count, 5);
-        assert_eq!(view.date_format, DEFAULT_DATE_FORMAT);
-        assert_eq!(view.expression, DEFAULT_EXPR_WITH_SECONDS);
-        view.restore_options(&serde_json::json!({}));
-        assert!(view.include_seconds);
-        assert_eq!(view.count, 5);
-        assert_eq!(view.date_format, DEFAULT_DATE_FORMAT);
+        view.expression = "not a cron".into();
+        view.reparse();
+        assert_eq!(view.error.as_deref(), Some("无效的 Cron 表达式"));
+        assert!(view.output.is_empty());
+        assert!(view.refresh_at.is_none());
+
+        view.expression.clear();
+        view.reparse();
+        assert!(view.error.is_none());
+        assert!(view.output.is_empty());
+        assert!(view.refresh_at.is_none());
     }
 }

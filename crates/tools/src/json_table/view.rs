@@ -1,15 +1,24 @@
+use serde::{Deserialize, Serialize};
+
+use crate::options::{PersistedOptions, ToolOptions};
 use crate::slot::ToolView;
 use crate::ui;
 
-use super::{json_to_table, TableFormat, ID};
+use super::{json_to_table, TableFormat};
 
 /// Settings JSON `format` values: `csv` | `tsv` | `fsv`. Unknown / missing → [`TableFormat::Csv`].
-const DEFAULT_FORMAT: TableFormat = TableFormat::Csv;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct JsonTableOptions {
+    format: TableFormat,
+}
+
+impl ToolOptions for JsonTableOptions {}
 
 pub struct JsonTableView {
     input: String,
     output: String,
-    format: TableFormat,
+    options: PersistedOptions<JsonTableOptions>,
     error: Option<String>,
 }
 
@@ -18,7 +27,7 @@ impl JsonTableView {
         Self {
             input: String::new(),
             output: String::new(),
-            format: TableFormat::Csv,
+            options: PersistedOptions::new(),
             error: None,
         }
     }
@@ -29,7 +38,7 @@ impl JsonTableView {
             self.output.clear();
             return;
         }
-        match json_to_table(&self.input, self.format) {
+        match json_to_table(&self.input, self.options.format) {
             Ok(table) => {
                 self.error = None;
                 self.output = table;
@@ -45,15 +54,19 @@ impl JsonTableView {
 impl ToolView for JsonTableView {
     fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            for (label, value) in [
-                ("CSV", TableFormat::Csv),
-                ("TSV", TableFormat::Tsv),
-                ("分号", TableFormat::Fsv),
-            ] {
-                if ui::toggle(ui, self.format == value, label).clicked() {
-                    self.format = value;
-                    self.reconvert();
+            let options_changed = self.options.update(|opts| {
+                for (label, value) in [
+                    ("CSV", TableFormat::Csv),
+                    ("TSV", TableFormat::Tsv),
+                    ("分号", TableFormat::Fsv),
+                ] {
+                    if ui::toggle(ui, opts.format == value, label).clicked() {
+                        opts.format = value;
+                    }
                 }
+            });
+            if options_changed {
+                self.reconvert();
             }
             ui::copy_button(ui, self.error.is_none().then_some(self.output.as_str()));
         });
@@ -64,7 +77,7 @@ impl ToolView for JsonTableView {
             |ui| {
                 input_changed = ui::labeled_code(
                     ui,
-                    ui::t("common.input"),
+                    ui::LABEL_INPUT,
                     "json-table-in",
                     &mut self.input,
                     "粘贴 JSON 对象数组",
@@ -74,7 +87,7 @@ impl ToolView for JsonTableView {
             |ui| {
                 ui::labeled_code(
                     ui,
-                    ui::t("common.output"),
+                    ui::LABEL_OUTPUT,
                     "json-table-out",
                     &mut self.output,
                     "表格",
@@ -92,35 +105,13 @@ impl ToolView for JsonTableView {
         self.reconvert();
     }
 
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        Some((
-            ID.to_string(),
-            serde_json::json!({
-                "format": format_to_settings(self.format),
-            }),
-        ))
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
+        self.options.take_dirty()
     }
 
     fn restore_options(&mut self, value: &serde_json::Value) {
-        self.format = format_from_settings(value.get("format").and_then(|v| v.as_str()));
+        self.options.restore(value);
         self.reconvert();
-    }
-}
-
-fn format_to_settings(format: TableFormat) -> &'static str {
-    match format {
-        TableFormat::Csv => "csv",
-        TableFormat::Tsv => "tsv",
-        TableFormat::Fsv => "fsv",
-    }
-}
-
-fn format_from_settings(value: Option<&str>) -> TableFormat {
-    match value {
-        Some("csv") => TableFormat::Csv,
-        Some("tsv") => TableFormat::Tsv,
-        Some("fsv") => TableFormat::Fsv,
-        _ => DEFAULT_FORMAT,
     }
 }
 
@@ -132,37 +123,31 @@ mod tests {
     const SAMPLE: &str = r#"[{"name":"Ada","id":1},{"name":"Bob","id":2}]"#;
 
     #[test]
-    fn persistable_options_are_format_only() {
+    fn dirty_options_emit_format_only() {
         let mut view = JsonTableView::new();
-        view.format = TableFormat::Tsv;
+        assert!(view.take_dirty_options().is_none());
         view.on_data_received(SAMPLE);
-        let (id, value) = view.persistable_options().unwrap();
-        assert_eq!(id, ID);
-        assert_eq!(value["format"], "tsv");
-        assert!(value.get("input").is_none());
-        assert!(value.get("output").is_none());
+        assert!(view.options.update(|opts| {
+            opts.format = TableFormat::Tsv;
+        }));
+        let value = view.take_dirty_options().expect("dirty options exported");
+        assert_eq!(value, serde_json::json!({ "format": "tsv" }));
         assert!(!value.to_string().contains("Ada"));
-        assert_eq!(view.input, SAMPLE);
+        assert!(view.take_dirty_options().is_none());
     }
 
     #[test]
-    fn restore_fsv_then_converts_independently() {
+    fn restore_legacy_format_and_fallback_then_converts() {
         let mut view = JsonTableView::new();
         view.restore_options(&serde_json::json!({ "format": "fsv" }));
-        assert_eq!(view.format, TableFormat::Fsv);
+        assert!(view.take_dirty_options().is_none());
+        assert_eq!(view.options.format, TableFormat::Fsv);
         view.on_data_received(SAMPLE);
         assert_eq!(view.output, "name;id\nAda;1\nBob;2");
-    }
 
-    #[test]
-    fn missing_and_illegal_format_use_csv() {
-        let mut view = JsonTableView::new();
-        view.format = TableFormat::Tsv;
         view.restore_options(&serde_json::json!({ "format": "xlsx" }));
-        assert_eq!(view.format, TableFormat::Csv);
-        view.restore_options(&serde_json::json!({}));
-        assert_eq!(view.format, TableFormat::Csv);
-        view.on_data_received(SAMPLE);
+        assert!(view.take_dirty_options().is_none());
+        assert_eq!(view.options.format, TableFormat::Csv);
         assert_eq!(view.output, "name,id\nAda,1\nBob,2");
     }
 }

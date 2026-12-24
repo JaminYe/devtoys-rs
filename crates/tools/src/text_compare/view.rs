@@ -1,15 +1,24 @@
+use serde::{Deserialize, Serialize};
+
+use crate::options::{PersistedOptions, ToolOptions};
 use crate::slot::ToolView;
 use crate::ui;
 
-use super::{diff_lines, diff_rows, DiffLine, DiffMode, DiffRow, DiffSpan, DiffTag, ID};
+use super::{diff_lines, diff_rows, DiffLine, DiffMode, DiffRow, DiffSpan, DiffTag};
 
-/// Settings JSON `mode`: `side_by_side` | `inline`. Unknown / missing → SideBySide.
-const DEFAULT_MODE: DiffMode = DiffMode::SideBySide;
+/// Settings JSON `mode`: `side_by_side` | `inline`. Unknown / missing → [`DiffMode::SideBySide`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct TextCompareOptions {
+    mode: DiffMode,
+}
+
+impl ToolOptions for TextCompareOptions {}
 
 pub struct TextCompareView {
     left: String,
     right: String,
-    mode: DiffMode,
+    options: PersistedOptions<TextCompareOptions>,
 }
 
 impl TextCompareView {
@@ -17,7 +26,7 @@ impl TextCompareView {
         Self {
             left: String::new(),
             right: String::new(),
-            mode: DiffMode::SideBySide,
+            options: PersistedOptions::new(),
         }
     }
 }
@@ -88,24 +97,14 @@ fn side_cell(
 impl ToolView for TextCompareView {
     fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui::toggle(
-                ui,
-                self.mode == DiffMode::SideBySide,
-                ui::t("text_compare.side_by_side"),
-            )
-            .clicked()
-            {
-                self.mode = DiffMode::SideBySide;
-            }
-            if ui::toggle(
-                ui,
-                self.mode == DiffMode::Inline,
-                ui::t("text_compare.inline"),
-            )
-            .clicked()
-            {
-                self.mode = DiffMode::Inline;
-            }
+            self.options.update(|opts| {
+                if ui::toggle(ui, opts.mode == DiffMode::SideBySide, "并排").clicked() {
+                    opts.mode = DiffMode::SideBySide;
+                }
+                if ui::toggle(ui, opts.mode == DiffMode::Inline, "行内").clicked() {
+                    opts.mode = DiffMode::Inline;
+                }
+            });
         });
         let editor_h = 200.0;
         ui.allocate_ui(egui::vec2(ui.available_width(), editor_h), |ui| {
@@ -114,20 +113,20 @@ impl ToolView for TextCompareView {
                 |ui| {
                     ui::labeled_code(
                         ui,
-                        ui::t("text_compare.original"),
+                        "原始内容",
                         "diff-left",
                         &mut self.left,
-                        ui::t("text_compare.original"),
+                        "原始内容",
                         true,
                     );
                 },
                 |ui| {
                     ui::labeled_code(
                         ui,
-                        ui::t("text_compare.modified"),
+                        "修改后内容",
                         "diff-right",
                         &mut self.right,
-                        ui::t("text_compare.modified"),
+                        "修改后内容",
                         true,
                     );
                 },
@@ -136,7 +135,7 @@ impl ToolView for TextCompareView {
         ui.label("差异");
         let danger = ui::danger(ui);
         let success = ui::success(ui);
-        let inline = self.mode == DiffMode::Inline;
+        let inline = self.options.mode == DiffMode::Inline;
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -165,32 +164,12 @@ impl ToolView for TextCompareView {
 
     fn on_data_received(&mut self, _payload: &str) {}
 
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        Some((
-            ID.to_string(),
-            serde_json::json!({
-                "mode": mode_to_settings(self.mode),
-            }),
-        ))
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
+        self.options.take_dirty()
     }
 
     fn restore_options(&mut self, value: &serde_json::Value) {
-        self.mode = mode_from_settings(value.get("mode").and_then(|v| v.as_str()));
-    }
-}
-
-fn mode_to_settings(mode: DiffMode) -> &'static str {
-    match mode {
-        DiffMode::SideBySide => "side_by_side",
-        DiffMode::Inline => "inline",
-    }
-}
-
-fn mode_from_settings(value: Option<&str>) -> DiffMode {
-    match value {
-        Some("side_by_side") => DiffMode::SideBySide,
-        Some("inline") => DiffMode::Inline,
-        _ => DEFAULT_MODE,
+        self.options.restore(value);
     }
 }
 
@@ -200,24 +179,26 @@ mod tests {
     use crate::slot::ToolView;
 
     #[test]
-    fn persistable_options_are_mode_only() {
+    fn dirty_options_emit_mode_only() {
         let mut view = TextCompareView::new();
-        view.mode = DiffMode::Inline;
+        assert!(view.take_dirty_options().is_none());
         view.left = "abc".into();
         view.right = "abd".into();
-        let (id, value) = view.persistable_options().unwrap();
-        assert_eq!(id, ID);
-        assert_eq!(value["mode"], "inline");
-        assert!(value.get("left").is_none());
-        assert!(value.get("right").is_none());
+        assert!(view.options.update(|opts| {
+            opts.mode = DiffMode::Inline;
+        }));
+        let value = view.take_dirty_options().expect("dirty options exported");
+        assert_eq!(value, serde_json::json!({ "mode": "inline" }));
         assert!(!value.to_string().contains("abc"));
+        assert!(view.take_dirty_options().is_none());
     }
 
     #[test]
     fn restore_inline_then_diff_uses_inline_hunks() {
         let mut view = TextCompareView::new();
         view.restore_options(&serde_json::json!({ "mode": "inline" }));
-        assert_eq!(view.mode, DiffMode::Inline);
+        assert!(view.take_dirty_options().is_none());
+        assert_eq!(view.options.mode, DiffMode::Inline);
         view.left = "a\nb".into();
         view.right = "a\nc".into();
         let hunks = diff_lines(&view.left, &view.right);
@@ -232,11 +213,15 @@ mod tests {
     #[test]
     fn missing_and_illegal_mode_use_side_by_side() {
         let mut view = TextCompareView::new();
-        view.mode = DiffMode::Inline;
+        view.options.update(|opts| {
+            opts.mode = DiffMode::Inline;
+        });
         view.restore_options(&serde_json::json!({ "mode": "unified" }));
-        assert_eq!(view.mode, DiffMode::SideBySide);
+        assert!(view.take_dirty_options().is_none());
+        assert_eq!(view.options.mode, DiffMode::SideBySide);
         view.restore_options(&serde_json::json!({}));
-        assert_eq!(view.mode, DiffMode::SideBySide);
+        assert!(view.take_dirty_options().is_none());
+        assert_eq!(view.options.mode, DiffMode::SideBySide);
         view.left = "a\nb".into();
         view.right = "a\nc".into();
         let rows = diff_rows(&view.left, &view.right);
@@ -246,18 +231,5 @@ mod tests {
         assert!(rows
             .iter()
             .any(|r| r.right.as_ref().is_some_and(|l| l.tag == DiffTag::Insert)));
-    }
-
-    #[test]
-    fn test_text_compare_i18n_keys() {
-        let keys = [
-            ("text_compare.original", "原始内容"),
-            ("text_compare.modified", "修改后内容"),
-            ("text_compare.side_by_side", "并排"),
-            ("text_compare.inline", "行内"),
-        ];
-        for (key, zh) in keys {
-            assert_eq!(devtoys_api::t(key), zh);
-        }
     }
 }

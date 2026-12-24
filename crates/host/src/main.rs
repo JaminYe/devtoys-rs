@@ -29,7 +29,10 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(Workspace::new()))
+            let ctx = cc.egui_ctx.clone();
+            Ok(Box::new(Workspace::new(std::sync::Arc::new(move || {
+                ctx.request_repaint();
+            }))))
         }),
     )
 }

@@ -1,11 +1,14 @@
 //! Shared egui helpers for tool views.
 
-use std::sync::LazyLock;
-
 use egui::{Color32, Ui, Vec2};
-pub fn t(key: &str) -> &str {
-    devtoys_api::t(key)
-}
+
+/// 跨工具高频复用的通用区域与动作标签。
+pub const LABEL_INPUT: &str = "输入";
+pub const LABEL_OUTPUT: &str = "输出";
+pub const LABEL_COPY: &str = "复制";
+pub const LABEL_COPIED: &str = "已复制 ✓";
+pub const LABEL_PASTE: &str = "粘贴";
+pub const LABEL_CLEAR: &str = "清空";
 
 pub fn danger(ui: &Ui) -> Color32 {
     if ui.visuals().dark_mode {
@@ -58,9 +61,9 @@ pub fn copy_button(ui: &mut Ui, payload: Option<&str>) -> egui::Response {
         .is_some_and(|s| now - s.copied_at < COPY_FEEDBACK_DURATION.as_secs_f64());
 
     let (label, fill) = if is_copied {
-        (t("common.copied"), success(ui))
+        (LABEL_COPIED, success(ui))
     } else {
-        (t("common.copy"), ui.visuals().selection.stroke.color)
+        (LABEL_COPY, ui.visuals().selection.stroke.color)
     };
     let response =
         ui.add(egui::Button::new(egui::RichText::new(label).color(Color32::WHITE)).fill(fill));
@@ -95,66 +98,40 @@ pub fn singleline(ui: &mut Ui, id: &str, text: &mut String, hint: &str) -> bool 
     .changed()
 }
 
-static SYNTAX_SET: LazyLock<syntect::parsing::SyntaxSet> =
-    LazyLock::new(syntect::parsing::SyntaxSet::load_defaults_newlines);
+/// 构建带有指定深/浅色主题的语法高亮 [`egui::text::LayoutJob`]。
+///
+/// - `language`: 语言标识（如 `"json"`, `"xml"`, `"sql"`）。为 `None` 或不支持的语言时回退为 `default_color` 等宽文本。
+/// - `dark`: 显式指定深色或浅色高亮主题（适用于独立切换深浅预览主题的视图）。
+/// - 语法不完整或解析异常时平滑降级，保证文本完全展示且不崩溃。
+pub fn highlight_layout_job_with_theme(
+    ui: &Ui,
+    src: &str,
+    language: Option<&str>,
+    dark: bool,
+    default_color: Color32,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
 
-static DARK_THEME: LazyLock<syntect::highlighting::Theme> = LazyLock::new(|| {
-    let mut themes = syntect::highlighting::ThemeSet::load_defaults();
-    themes
-        .themes
-        .remove("base16-ocean.dark")
-        .or_else(|| themes.themes.remove("Solarized (dark)"))
-        .unwrap_or_else(|| {
-            themes
-                .themes
-                .into_values()
-                .next()
-                .expect("syntect default theme")
-        })
-});
+    for span in crate::highlight::highlight(src, language, dark) {
+        let color = span
+            .color
+            .map(|rgb| Color32::from_rgb(rgb.r, rgb.g, rgb.b))
+            .unwrap_or(default_color);
+        job.append(
+            span.text,
+            0.0,
+            egui::text::TextFormat {
+                font_id: font_id.clone(),
+                color,
+                ..Default::default()
+            },
+        );
+    }
 
-static LIGHT_THEME: LazyLock<syntect::highlighting::Theme> = LazyLock::new(|| {
-    let mut themes = syntect::highlighting::ThemeSet::load_defaults();
-    themes
-        .themes
-        .remove("InspiredGitHub")
-        .or_else(|| themes.themes.remove("Solarized (light)"))
-        .unwrap_or_else(|| {
-            themes
-                .themes
-                .into_values()
-                .next()
-                .expect("syntect default theme")
-        })
-});
-
-fn syntax_set() -> &'static syntect::parsing::SyntaxSet {
-    &SYNTAX_SET
-}
-
-fn dark_theme() -> &'static syntect::highlighting::Theme {
-    &DARK_THEME
-}
-
-fn light_theme() -> &'static syntect::highlighting::Theme {
-    &LIGHT_THEME
-}
-
-fn syntax_for(lang: &str) -> Option<&'static syntect::parsing::SyntaxReference> {
-    let token = lang.split_whitespace().next().unwrap_or(lang);
-    let ss = syntax_set();
-    ss.find_syntax_by_token(token)
-        .or_else(|| ss.find_syntax_by_token(&token.to_ascii_lowercase()))
-        .or_else(|| ss.find_syntax_by_extension(token))
-        .or_else(|| ss.find_syntax_by_extension(&token.to_ascii_lowercase()))
-        .or_else(|| ss.find_syntax_by_name(token))
-        .or_else(|| {
-            if token.eq_ignore_ascii_case("sql") || token.to_ascii_lowercase().contains("sql") {
-                ss.find_syntax_by_token("sql")
-            } else {
-                None
-            }
-        })
+    job
 }
 
 /// 构建带有语法高亮的 [`egui::text::LayoutJob`]。
@@ -168,72 +145,49 @@ pub fn highlight_layout_job(
     language: Option<&str>,
     wrap_width: f32,
 ) -> egui::text::LayoutJob {
-    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
-    let default_color = ui.visuals().text_color();
-    let default_format = egui::text::TextFormat {
-        font_id: font_id.clone(),
-        color: default_color,
-        ..Default::default()
-    };
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = wrap_width;
+    highlight_layout_job_with_theme(
+        ui,
+        src,
+        language,
+        ui.visuals().dark_mode,
+        ui.visuals().text_color(),
+        wrap_width,
+    )
+}
 
-    if src.is_empty() {
-        return job;
-    }
-
-    let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) else {
-        job.append(src, 0.0, default_format);
-        return job;
-    };
-
-    let Some(syntax) = syntax_for(lang) else {
-        job.append(src, 0.0, default_format);
-        return job;
-    };
-
-    let theme = if ui.visuals().dark_mode {
-        dark_theme()
+/// 只读高亮代码块：根据 `dark` 自适应背景与边框，无论是否指定语言均通过 `LayoutJob` + `selectable(true)`
+/// 支持语法高亮与鼠标选中复制。
+pub fn code_block(ui: &mut Ui, src: &str, language: Option<&str>, dark: bool) -> egui::Response {
+    let (fill, border) = if dark {
+        (
+            Color32::from_rgb(0x16, 0x18, 0x1d),
+            Color32::from_rgb(0x32, 0x37, 0x41),
+        )
     } else {
-        light_theme()
+        (
+            Color32::from_rgb(0xee, 0xf0, 0xf3),
+            Color32::from_rgb(0xd8, 0xdc, 0xe2),
+        )
     };
+    let fallback = crate::highlight::default_text_color(dark);
+    let default_color = Color32::from_rgb(fallback.r, fallback.g, fallback.b);
+    let job =
+        highlight_layout_job_with_theme(ui, src, language, dark, default_color, f32::INFINITY);
 
-    let mut highlighter = syntect::easy::HighlightLines::new(syntax, theme);
-    let ss = syntax_set();
-    for line in syntect::util::LinesWithEndings::from(src) {
-        match highlighter.highlight_line(line, ss) {
-            Ok(ranges) => {
-                for (style, slice) in ranges {
-                    if slice.is_empty() {
-                        continue;
-                    }
-                    let color = Color32::from_rgb(
-                        style.foreground.r,
-                        style.foreground.g,
-                        style.foreground.b,
-                    );
-                    job.append(
-                        slice,
-                        0.0,
-                        egui::text::TextFormat {
-                            font_id: font_id.clone(),
-                            color,
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-            Err(_) => {
-                job.append(line, 0.0, default_format.clone());
-            }
-        }
-    }
-
-    if job.text.is_empty() && !src.is_empty() {
-        job.append(src, 0.0, default_format);
-    }
-
-    job
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.style_mut().visuals.override_text_color = None;
+            ui.add(
+                egui::Label::new(job)
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(true),
+            )
+        })
+        .inner
 }
 
 /// 多行代码编辑器：支持语法着色、只读/可编辑切换及占位提示。
@@ -299,7 +253,7 @@ pub fn split_2(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut 
     let spacing = 12.0;
     let total = ui.available_size();
     let w = ((total.x - spacing) / 2.0).max(80.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         ui.set_min_height(total.y);
         ui.allocate_ui(Vec2::new(w, total.y), left);
         ui.add_space(spacing);
@@ -316,6 +270,62 @@ pub fn png_image(bytes: &[u8]) -> Option<egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_code_editors_keep_labels_top_aligned_with_long_content() {
+        let ctx = egui::Context::default();
+        let mut input = (0..60)
+            .map(|i| format!("  \"field_{i}\": \"value\",\n"))
+            .collect::<String>();
+        let mut output = input.clone();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1000.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            split_2(
+                ui,
+                |ui| {
+                    labeled_code_editor(
+                        ui,
+                        "input",
+                        "layout-in",
+                        &mut input,
+                        "",
+                        true,
+                        Some("json"),
+                    );
+                },
+                |ui| {
+                    labeled_code_editor(
+                        ui,
+                        "output",
+                        "layout-out",
+                        &mut output,
+                        "",
+                        false,
+                        Some("json"),
+                    );
+                },
+            );
+        });
+        out.textures_delta.clear();
+        let label_y = |label: &str| {
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.y),
+                _ => None,
+            })
+        };
+        let input_y = label_y("input").expect("input label must be visible");
+        let output_y = label_y("output").expect("output label must be visible");
+        assert!(
+            (input_y - output_y).abs() < 1.0,
+            "editor labels must align: input={input_y}, output={output_y}"
+        );
+    }
 
     // ---- copy_button 深模块测试：真实指针事件，不注入私有状态 ----
 

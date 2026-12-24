@@ -4,19 +4,36 @@ use std::sync::{
     Arc,
 };
 
+use serde::{Deserialize, Serialize};
+
+use crate::options::{PersistedOptions, ToolOptions};
 use crate::slot::ToolView;
 use crate::ui;
 
 use super::helper::{
-    highlight_code, load_preview_image_with, parse_markdown, preview_click_dest, Block,
-    ImageFetcher, Inline, ListItem, MarkdownDocument, PreviewClickNode, TableAlignment,
-    UreqFetcher,
+    load_preview_image_with, parse_markdown, preview_click_dest, Block, ImageFetcher, Inline,
+    ListItem, MarkdownDocument, PreviewClickNode, TableAlignment, UreqFetcher,
 };
 use super::markdown_to_html;
-use super::ID;
 
-/// Settings JSON `preview_dark`. Unknown / missing → true. Editor/HTML are not persisted.
+/// Settings JSON `preview_dark`. Unknown / missing → `true`. Editor/HTML are not persisted.
 const DEFAULT_PREVIEW_DARK: bool = true;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct MarkdownPreviewOptions {
+    preview_dark: bool,
+}
+
+impl Default for MarkdownPreviewOptions {
+    fn default() -> Self {
+        Self {
+            preview_dark: DEFAULT_PREVIEW_DARK,
+        }
+    }
+}
+
+impl ToolOptions for MarkdownPreviewOptions {}
 
 const HEADING_SIZES: [f32; 6] = [22.0, 18.0, 16.0, 15.0, 14.0, 13.0];
 const LIST_INDENT: f32 = 16.0;
@@ -25,7 +42,7 @@ pub struct MarkdownPreviewView {
     editor: String,
     html: String,
     document: MarkdownDocument,
-    preview_dark: bool,
+    options: PersistedOptions<MarkdownPreviewOptions>,
     doc_generation: u64,
     images: HashMap<String, CachedImage>,
     image_tx: Sender<ImageLoadResult>,
@@ -89,7 +106,7 @@ impl MarkdownPreviewView {
             editor: String::new(),
             html: String::new(),
             document: MarkdownDocument::default(),
-            preview_dark: true,
+            options: PersistedOptions::new(),
             doc_generation: 0,
             images: HashMap::new(),
             image_tx,
@@ -178,7 +195,6 @@ struct Style {
 struct RenderCtx<'a> {
     images: &'a mut HashMap<String, CachedImage>,
     table_seq: u32,
-    #[allow(dead_code)]
     dark: bool,
     fetcher: &'a Arc<dyn ImageFetcher>,
     image_tx: &'a Sender<ImageLoadResult>,
@@ -243,7 +259,7 @@ fn render_block(ui: &mut egui::Ui, block: &Block, ctx: &mut RenderCtx<'_>, list_
             render_table(ui, alignments, header, rows, ctx);
         }
         Block::CodeBlock { language, content } => {
-            render_code_block(ui, language.as_deref(), content);
+            render_code_block(ui, language.as_deref(), content, ctx.dark);
         }
         Block::BlockQuote { children } => {
             ui.horizontal(|ui| {
@@ -376,45 +392,8 @@ fn render_table_cell(
     );
 }
 
-fn render_code_block(ui: &mut egui::Ui, language: Option<&str>, content: &str) {
-    let src = content.trim_end();
-    let highlighted = language.filter(|token| !token.is_empty()).is_some();
-    let fill = if highlighted {
-        egui::Color32::from_rgb(0xfb, 0xfb, 0xfb)
-    } else {
-        ui.visuals().code_bg_color
-    };
-    egui::Frame::new()
-        .fill(fill)
-        .corner_radius(4)
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            if highlighted {
-                ui.style_mut().visuals.override_text_color = None;
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    for span in highlight_code(language, src) {
-                        let (r, g, b) = span.color;
-                        let color = egui::Color32::from_rgb(r, g, b);
-                        for (index, piece) in span.text.split('\n').enumerate() {
-                            if index > 0 {
-                                ui.label(egui::RichText::new("\n").monospace());
-                            }
-                            if !piece.is_empty() {
-                                ui.label(egui::RichText::new(piece).monospace().color(color));
-                            }
-                        }
-                    }
-                });
-            } else {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(src).monospace())
-                        .wrap_mode(egui::TextWrapMode::Extend)
-                        .selectable(true),
-                );
-            }
-        });
+fn render_code_block(ui: &mut egui::Ui, language: Option<&str>, content: &str, dark: bool) {
+    ui::code_block(ui, content.trim_end(), language, dark);
 }
 
 fn render_inlines(ui: &mut egui::Ui, inlines: &[Inline], style: Style, ctx: &mut RenderCtx<'_>) {
@@ -748,12 +727,14 @@ impl ToolView for MarkdownPreviewView {
     fn ui(&mut self, ui: &mut egui::Ui) {
         self.poll_image_results(ui.ctx());
         ui.horizontal_wrapped(|ui| {
-            if ui::toggle(ui, self.preview_dark, ui::t("settings.theme_dark")).clicked() {
-                self.preview_dark = true;
-            }
-            if ui::toggle(ui, !self.preview_dark, ui::t("settings.theme_light")).clicked() {
-                self.preview_dark = false;
-            }
+            self.options.update(|opts| {
+                if ui::toggle(ui, opts.preview_dark, "深色").clicked() {
+                    opts.preview_dark = true;
+                }
+                if ui::toggle(ui, !opts.preview_dark, "浅色").clicked() {
+                    opts.preview_dark = false;
+                }
+            });
         });
         let spacing = 12.0;
         let total = ui.available_size();
@@ -763,7 +744,7 @@ impl ToolView for MarkdownPreviewView {
             ui.allocate_ui(egui::vec2(w, total.y), |ui| {
                 if ui::labeled_code(
                     ui,
-                    ui::t("common.input"),
+                    ui::LABEL_INPUT,
                     "md-editor",
                     &mut self.editor,
                     "Markdown",
@@ -773,7 +754,7 @@ impl ToolView for MarkdownPreviewView {
                 }
             });
             ui.add_space(spacing);
-            let preview_dark = self.preview_dark;
+            let preview_dark = self.options.preview_dark;
             ui.allocate_ui(egui::vec2(w, total.y), |ui| {
                 ui.vertical(|ui| {
                     ui.label("预览");
@@ -829,20 +810,12 @@ impl ToolView for MarkdownPreviewView {
         self.refresh();
     }
 
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        Some((
-            ID.to_string(),
-            serde_json::json!({
-                "preview_dark": self.preview_dark,
-            }),
-        ))
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
+        self.options.take_dirty()
     }
 
     fn restore_options(&mut self, value: &serde_json::Value) {
-        self.preview_dark = value
-            .get("preview_dark")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_PREVIEW_DARK);
+        self.options.restore(value);
     }
 }
 
@@ -852,26 +825,28 @@ mod tests {
     use crate::slot::ToolView;
 
     #[test]
-    fn persistable_options_are_preview_dark_only() {
+    fn dirty_options_emit_preview_dark_only() {
         let mut view = MarkdownPreviewView::new();
-        view.preview_dark = false;
+        assert!(view.take_dirty_options().is_none());
         view.editor = "# secret".into();
         view.html = "<h1>secret</h1>".into();
-        let (id, value) = view.persistable_options().unwrap();
-        assert_eq!(id, ID);
-        assert_eq!(value["preview_dark"], false);
-        assert!(value.get("editor").is_none());
-        assert!(value.get("html").is_none());
+        assert!(view.options.update(|opts| {
+            opts.preview_dark = false;
+        }));
+        let value = view.take_dirty_options().expect("dirty options exported");
+        assert_eq!(value, serde_json::json!({ "preview_dark": false }));
         assert!(!value.to_string().contains("secret"));
+        assert!(view.take_dirty_options().is_none());
     }
 
     #[test]
     fn restore_light_preview_then_html_still_follows_editor() {
         let mut view = MarkdownPreviewView::new();
         view.restore_options(&serde_json::json!({ "preview_dark": false }));
-        assert!(!view.preview_dark);
+        assert!(view.take_dirty_options().is_none());
+        assert!(!view.options.preview_dark);
         view.on_data_received("[pic](https://example.com/a.png)");
-        assert!(!view.preview_dark);
+        assert!(!view.options.preview_dark);
         assert!(
             view.html.contains("https://example.com/a.png"),
             "{}",
@@ -886,18 +861,21 @@ mod tests {
     }
 
     #[test]
-    fn missing_preview_dark_defaults_true() {
+    fn missing_or_invalid_preview_dark_defaults_true() {
         let mut view = MarkdownPreviewView::new();
-        view.preview_dark = false;
-        view.restore_options(&serde_json::json!({}));
-        assert!(view.preview_dark);
-    }
+        view.options.update(|opts| {
+            opts.preview_dark = false;
+        });
+        view.restore_options(&serde_json::json!({ "preview_dark": "light" }));
+        assert!(view.take_dirty_options().is_none());
+        assert!(view.options.preview_dark);
 
-    #[test]
-    fn test_markdown_preview_i18n_keys() {
-        assert_eq!(devtoys_api::t("markdown.title"), "Markdown 预览");
-        assert_eq!(devtoys_api::t("settings.theme_dark"), "深色");
-        assert_eq!(devtoys_api::t("settings.theme_light"), "浅色");
+        view.options.update(|opts| {
+            opts.preview_dark = false;
+        });
+        view.restore_options(&serde_json::json!({}));
+        assert!(view.take_dirty_options().is_none());
+        assert!(view.options.preview_dark);
     }
 
     fn test_png_bytes() -> Vec<u8> {
@@ -1157,5 +1135,294 @@ mod tests {
 
         view.poll_image_results(&ctx);
         assert!(view.images()[url].is_ready());
+    }
+
+    fn collect_shapes_recursive<'a>(
+        shapes: &'a [egui::epaint::ClippedShape],
+        out: &mut Vec<&'a egui::Shape>,
+    ) {
+        for clipped in shapes {
+            collect_shape(&clipped.shape, out);
+        }
+    }
+
+    fn collect_shape<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_shape(child, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    fn run_frame_with_input(
+        view: &mut MarkdownPreviewView,
+        ctx: &egui::Context,
+        input: egui::RawInput,
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_ui(input, |ui| {
+            view.ui(ui);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn preview_raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn find_code_text_shape<'a>(
+        shapes: &[&'a egui::Shape],
+        expected_text: &str,
+    ) -> Option<&'a egui::epaint::TextShape> {
+        shapes.iter().find_map(|shape| match shape {
+            egui::Shape::Text(text) if text.galley.text() == expected_text => Some(text),
+            _ => None,
+        })
+    }
+
+    fn enclosing_code_frame<'a>(
+        shapes: &[&'a egui::Shape],
+        text_rect: egui::Rect,
+    ) -> Option<&'a egui::epaint::RectShape> {
+        shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill != egui::Color32::TRANSPARENT
+                        && rect.rect.contains_rect(text_rect) =>
+                {
+                    Some(rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+    }
+
+    fn luminance(color: egui::Color32) -> f32 {
+        0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32
+    }
+
+    fn copied_text(out: &egui::FullOutput) -> Option<String> {
+        out.platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+    }
+
+    fn assert_code_block_selectable_and_copyable(markdown: &str, expected_code: &str, dark: bool) {
+        let ctx = egui::Context::default();
+        // Match host/src/theme.rs where global selectable_labels is disabled.
+        ctx.global_style_mut(|s| s.interaction.selectable_labels = false);
+        ctx.set_visuals(if dark {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        });
+
+        let mut view = MarkdownPreviewView::new();
+        view.restore_options(&serde_json::json!({ "preview_dark": dark }));
+        view.on_data_received(markdown);
+
+        let out1 = run_frame_with_input(&mut view, &ctx, preview_raw_input(vec![]));
+        let mut shapes = Vec::new();
+        collect_shapes_recursive(&out1.shapes, &mut shapes);
+
+        let text_shape = find_code_text_shape(&shapes, expected_code).unwrap_or_else(|| {
+            panic!("expected single LayoutJob text shape for code block: {expected_code:?}")
+        });
+        let text_rect = text_shape.galley.rect.translate(text_shape.pos.to_vec2());
+        let start = egui::pos2(text_rect.min.x + 1.0, text_rect.center().y);
+        let end = egui::pos2(text_rect.max.x - 1.0, text_rect.center().y);
+
+        // Drag across the code block text to select it, then trigger Copy.
+        let _ = run_frame_with_input(
+            &mut view,
+            &ctx,
+            preview_raw_input(vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerMoved(end),
+                egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]),
+        );
+
+        let out3 =
+            run_frame_with_input(&mut view, &ctx, preview_raw_input(vec![egui::Event::Copy]));
+        let copied = copied_text(&out3)
+            .unwrap_or_else(|| panic!("expected CopyText for code block {expected_code:?}"));
+        assert!(
+            !copied.is_empty() && expected_code.contains(&copied),
+            "copied={copied:?} should come from {expected_code:?}"
+        );
+    }
+
+    #[test]
+    fn code_block_adapts_background_border_and_syntax_colors_to_preview_theme() {
+        let code = r#"{"name": "DevToys", "count": 42}"#;
+        let markdown = format!("```json\n{code}\n```");
+
+        // Dark preview inside a LIGHT host theme: must stay dark (no #fbfbfb leak).
+        let ctx_dark = egui::Context::default();
+        ctx_dark.set_visuals(egui::Visuals::light());
+        let mut dark_view = MarkdownPreviewView::new();
+        dark_view.restore_options(&serde_json::json!({ "preview_dark": true }));
+        dark_view.on_data_received(&markdown);
+        let out_dark = run_frame_with_input(&mut dark_view, &ctx_dark, preview_raw_input(vec![]));
+        let mut dark_shapes = Vec::new();
+        collect_shapes_recursive(&out_dark.shapes, &mut dark_shapes);
+
+        let dark_text = find_code_text_shape(&dark_shapes, code)
+            .expect("dark preview code block should render as a single LayoutJob");
+        assert_eq!(
+            dark_text.override_text_color, None,
+            "code block text must not be overwritten by preview override_text_color"
+        );
+        let dark_colors: HashSet<_> = dark_text
+            .galley
+            .job
+            .sections
+            .iter()
+            .map(|s| s.format.color)
+            .collect();
+        assert!(
+            dark_colors.len() > 1,
+            "dark JSON code block should have multiple highlight colors"
+        );
+        let dark_frame = enclosing_code_frame(
+            &dark_shapes,
+            dark_text.galley.rect.translate(dark_text.pos.to_vec2()),
+        )
+        .expect("dark code block should have enclosing frame");
+        assert!(
+            luminance(dark_frame.fill) < 80.0,
+            "dark preview code block must use a dark fill, got {:?}",
+            dark_frame.fill
+        );
+        assert!(
+            dark_frame.stroke.width > 0.0,
+            "dark preview code block should render an adaptive border"
+        );
+
+        // Light preview inside a DARK host theme: must stay light with light syntax colors.
+        let ctx_light = egui::Context::default();
+        ctx_light.set_visuals(egui::Visuals::dark());
+        let mut light_view = MarkdownPreviewView::new();
+        light_view.restore_options(&serde_json::json!({ "preview_dark": false }));
+        light_view.on_data_received(&markdown);
+        let out_light =
+            run_frame_with_input(&mut light_view, &ctx_light, preview_raw_input(vec![]));
+        let mut light_shapes = Vec::new();
+        collect_shapes_recursive(&out_light.shapes, &mut light_shapes);
+
+        let light_text = find_code_text_shape(&light_shapes, code)
+            .expect("light preview code block should render as a single LayoutJob");
+        assert_eq!(
+            light_text.override_text_color, None,
+            "code block text must not be overwritten by preview override_text_color"
+        );
+        let light_colors: HashSet<_> = light_text
+            .galley
+            .job
+            .sections
+            .iter()
+            .map(|s| s.format.color)
+            .collect();
+        assert!(
+            light_colors.len() > 1,
+            "light JSON code block should have multiple highlight colors"
+        );
+        let light_frame = enclosing_code_frame(
+            &light_shapes,
+            light_text.galley.rect.translate(light_text.pos.to_vec2()),
+        )
+        .expect("light code block should have enclosing frame");
+        assert!(
+            luminance(light_frame.fill) > 180.0,
+            "light preview code block must use a light fill, got {:?}",
+            light_frame.fill
+        );
+        assert!(
+            light_frame.stroke.width > 0.0,
+            "light preview code block should render an adaptive border"
+        );
+        assert_ne!(
+            dark_colors, light_colors,
+            "dark and light preview code blocks should use distinct syntax themes"
+        );
+    }
+
+    #[test]
+    fn code_blocks_with_and_without_language_are_selectable_and_copyable() {
+        let json_code = r#"{"msg": "hello"}"#;
+        let plain_code = "plain_unlabeled_code_snippet";
+
+        assert_code_block_selectable_and_copyable(
+            &format!("```json\n{json_code}\n```"),
+            json_code,
+            true,
+        );
+        assert_code_block_selectable_and_copyable(
+            &format!("```json\n{json_code}\n```"),
+            json_code,
+            false,
+        );
+        assert_code_block_selectable_and_copyable(
+            &format!("```\n{plain_code}\n```"),
+            plain_code,
+            true,
+        );
+        assert_code_block_selectable_and_copyable(
+            &format!("```\n{plain_code}\n```"),
+            plain_code,
+            false,
+        );
+
+        // Unlabeled and empty code blocks also adapt their fill/text contrast without panicking.
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        let mut view = MarkdownPreviewView::new();
+        view.restore_options(&serde_json::json!({ "preview_dark": true }));
+        view.on_data_received(&format!("```\n{plain_code}\n```\n\n```json\n```"));
+        let out = run_frame_with_input(&mut view, &ctx, preview_raw_input(vec![]));
+        let mut shapes = Vec::new();
+        collect_shapes_recursive(&out.shapes, &mut shapes);
+        let plain_text = find_code_text_shape(&shapes, plain_code)
+            .expect("unlabeled code block should render as LayoutJob");
+        let plain_frame = enclosing_code_frame(
+            &shapes,
+            plain_text.galley.rect.translate(plain_text.pos.to_vec2()),
+        )
+        .expect("unlabeled dark code block should have enclosing frame");
+        assert!(
+            luminance(plain_frame.fill) < 80.0,
+            "unlabeled dark preview code block must use dark fill even in light host"
+        );
+        assert!(
+            luminance(plain_text.galley.job.sections[0].format.color) > 180.0,
+            "unlabeled dark preview code block must use bright fallback text"
+        );
     }
 }

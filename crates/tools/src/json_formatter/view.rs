@@ -1,18 +1,26 @@
+use serde::{Deserialize, Serialize};
+
+use crate::options::{PersistedOptions, ToolOptions};
 use crate::slot::ToolView;
 use crate::ui;
 
-use super::{format_json, Indentation, ID};
+use super::{format_json, Indentation};
 
-/// Settings JSON `indent` values: `two_spaces` | `four_spaces` | `one_tab` | `minified`.
-/// Unknown / missing → [`Indentation::TwoSpaces`]. `sort_properties` missing → false.
-const DEFAULT_INDENT: Indentation = Indentation::TwoSpaces;
-const DEFAULT_SORT_PROPERTIES: bool = false;
+/// Settings JSON `indent`: `two_spaces` | `four_spaces` | `one_tab` | `minified`.
+/// Unknown / missing → [`Indentation::TwoSpaces`]. `sort_properties` missing → `false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct JsonFormatterOptions {
+    indent: Indentation,
+    sort_properties: bool,
+}
+
+impl ToolOptions for JsonFormatterOptions {}
 
 pub struct JsonFormatterView {
     input: String,
     output: String,
-    indent: Indentation,
-    sort_properties: bool,
+    options: PersistedOptions<JsonFormatterOptions>,
     error: Option<String>,
 }
 
@@ -21,8 +29,7 @@ impl JsonFormatterView {
         Self {
             input: String::new(),
             output: String::new(),
-            indent: DEFAULT_INDENT,
-            sort_properties: DEFAULT_SORT_PROPERTIES,
+            options: PersistedOptions::new(),
             error: None,
         }
     }
@@ -33,7 +40,11 @@ impl JsonFormatterView {
             self.output.clear();
             return;
         }
-        match format_json(&self.input, self.indent, self.sort_properties) {
+        match format_json(
+            &self.input,
+            self.options.indent,
+            self.options.sort_properties,
+        ) {
             Ok(formatted) => {
                 self.error = None;
                 self.output = formatted;
@@ -46,62 +57,26 @@ impl JsonFormatterView {
     }
 }
 
-fn indent_to_settings(indent: Indentation) -> &'static str {
-    match indent {
-        Indentation::TwoSpaces => "two_spaces",
-        Indentation::FourSpaces => "four_spaces",
-        Indentation::OneTab => "one_tab",
-        Indentation::Minified => "minified",
-    }
-}
-
-fn indent_from_settings(value: Option<&str>) -> Indentation {
-    match value {
-        Some("two_spaces") => Indentation::TwoSpaces,
-        Some("four_spaces") => Indentation::FourSpaces,
-        Some("one_tab") => Indentation::OneTab,
-        Some("minified") => Indentation::Minified,
-        _ => DEFAULT_INDENT,
-    }
-}
-
 impl ToolView for JsonFormatterView {
     fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            for (label, value) in [
-                (ui::t("common.two_spaces"), Indentation::TwoSpaces),
-                (ui::t("common.four_spaces"), Indentation::FourSpaces),
-                (ui::t("common.one_tab"), Indentation::OneTab),
-                (ui::t("common.minified"), Indentation::Minified),
-            ] {
-                if ui::toggle(ui, self.indent == value, label).clicked() {
-                    self.indent = value;
-                    self.reformat();
-                }
-            }
-            if ui
-                .checkbox(&mut self.sort_properties, ui::t("json.sort_properties"))
-                .changed()
-            {
+            let options_changed = self.options.update(|opts| {
+                Indentation::selector(ui, &mut opts.indent, &Indentation::ALL);
+                ui.checkbox(&mut opts.sort_properties, "属性排序");
+            });
+            if options_changed {
                 self.reformat();
             }
             ui::copy_button(ui, self.error.is_none().then_some(self.output.as_str()));
         });
-        let err_text = self.error.as_deref().map(|e| {
-            if e == "非法 JSON" {
-                ui::t("json.invalid")
-            } else {
-                e
-            }
-        });
-        ui::error_label(ui, err_text);
+        ui::error_label(ui, self.error.as_deref());
         let mut input_changed = false;
         ui::split_2(
             ui,
             |ui| {
                 input_changed = ui::labeled_code_editor(
                     ui,
-                    ui::t("common.input"),
+                    ui::LABEL_INPUT,
                     "json-in",
                     &mut self.input,
                     "粘贴 JSON",
@@ -112,7 +87,7 @@ impl ToolView for JsonFormatterView {
             |ui| {
                 ui::labeled_code_editor(
                     ui,
-                    ui::t("common.output"),
+                    ui::LABEL_OUTPUT,
                     "json-out",
                     &mut self.output,
                     "格式化结果",
@@ -131,22 +106,12 @@ impl ToolView for JsonFormatterView {
         self.reformat();
     }
 
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        Some((
-            ID.to_string(),
-            serde_json::json!({
-                "indent": indent_to_settings(self.indent),
-                "sort_properties": self.sort_properties,
-            }),
-        ))
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
+        self.options.take_dirty()
     }
 
     fn restore_options(&mut self, value: &serde_json::Value) {
-        self.indent = indent_from_settings(value.get("indent").and_then(|v| v.as_str()));
-        self.sort_properties = value
-            .get("sort_properties")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_SORT_PROPERTIES);
+        self.options.restore(value);
         self.reformat();
     }
 }
@@ -159,105 +124,68 @@ mod tests {
     const SAMPLE: &str = r#"{"z":1,"a":2}"#;
 
     #[test]
-    fn persistable_options_are_indent_and_sort_only() {
-        let mut view = JsonFormatterView::new();
-        view.indent = Indentation::FourSpaces;
-        view.sort_properties = true;
-        view.on_data_received(SAMPLE);
-        let (id, value) = view.persistable_options().unwrap();
-        assert_eq!(id, ID);
-        assert_eq!(value["indent"], "four_spaces");
-        assert_eq!(value["sort_properties"], true);
-        assert!(value.get("input").is_none());
-        assert!(value.get("output").is_none());
-        let dumped = value.to_string();
-        assert!(!dumped.contains("secret") && !dumped.contains(SAMPLE));
-        assert_eq!(view.input, SAMPLE);
+    fn restore_legacy_settings_and_format_independently() {
+        let cases = [
+            (
+                serde_json::json!({ "indent": "four_spaces", "sort_properties": true }),
+                Indentation::FourSpaces,
+                true,
+                "{\n    \"a\": 2,\n    \"z\": 1\n}",
+            ),
+            (
+                serde_json::json!({ "indent": "minified", "sort_properties": true }),
+                Indentation::Minified,
+                true,
+                r#"{"a":2,"z":1}"#,
+            ),
+            (
+                serde_json::json!({ "indent": "one_tab", "sort_properties": false }),
+                Indentation::OneTab,
+                false,
+                "{\n\t\"z\": 1,\n\t\"a\": 2\n}",
+            ),
+            (
+                serde_json::json!({ "indent": "eight_spaces", "sort_properties": true }),
+                Indentation::TwoSpaces,
+                true,
+                "{\n  \"a\": 2,\n  \"z\": 1\n}",
+            ),
+        ];
+
+        for (stored, expected_indent, expected_sort, expected_output) in cases {
+            let mut view = JsonFormatterView::new();
+            view.restore_options(&stored);
+            assert!(
+                view.take_dirty_options().is_none(),
+                "restore must not mark dirty"
+            );
+            assert_eq!(view.options.indent, expected_indent);
+            assert_eq!(view.options.sort_properties, expected_sort);
+            view.on_data_received(SAMPLE);
+            assert_eq!(view.output, expected_output);
+        }
     }
 
     #[test]
-    fn restore_four_spaces_sorted_then_formats_independently() {
+    fn dirty_options_emit_non_sensitive_json_only_after_change() {
         let mut view = JsonFormatterView::new();
-        view.restore_options(&serde_json::json!({
-            "indent": "four_spaces",
-            "sort_properties": true
+        view.on_data_received(SAMPLE);
+        assert!(view.take_dirty_options().is_none());
+
+        assert!(view.options.update(|opts| {
+            opts.indent = Indentation::FourSpaces;
+            opts.sort_properties = true;
         }));
-        view.on_data_received(SAMPLE);
-        assert_eq!(view.indent, Indentation::FourSpaces);
-        assert!(view.sort_properties);
-        assert_eq!(view.output, "{\n    \"a\": 2,\n    \"z\": 1\n}");
-    }
-
-    #[test]
-    fn restore_minified_sorted_then_formats_independently() {
-        let mut view = JsonFormatterView::new();
-        view.restore_options(&serde_json::json!({
-            "indent": "minified",
-            "sort_properties": true
-        }));
-        view.on_data_received(SAMPLE);
-        assert_eq!(view.output, r#"{"a":2,"z":1}"#);
-    }
-
-    #[test]
-    fn restore_one_tab_unsorted_then_formats_independently() {
-        let mut view = JsonFormatterView::new();
-        view.restore_options(&serde_json::json!({
-            "indent": "one_tab",
-            "sort_properties": false
-        }));
-        view.on_data_received(SAMPLE);
-        assert_eq!(view.output, "{\n\t\"z\": 1,\n\t\"a\": 2\n}");
-    }
-
-    #[test]
-    fn missing_fields_use_documented_defaults() {
-        let mut view = JsonFormatterView::new();
-        view.indent = Indentation::Minified;
-        view.sort_properties = true;
-        view.restore_options(&serde_json::json!({}));
-        assert_eq!(view.indent, Indentation::TwoSpaces);
-        assert!(!view.sort_properties);
-        view.on_data_received(SAMPLE);
-        assert_eq!(view.output, "{\n  \"z\": 1,\n  \"a\": 2\n}");
-    }
-
-    #[test]
-    fn illegal_indent_defaults_but_keeps_valid_sort() {
-        let mut view = JsonFormatterView::new();
-        view.restore_options(&serde_json::json!({
-            "indent": "eight_spaces",
-            "sort_properties": true
-        }));
-        assert_eq!(view.indent, Indentation::TwoSpaces);
-        assert!(view.sort_properties);
-        view.on_data_received(SAMPLE);
-        assert_eq!(view.output, "{\n  \"a\": 2,\n  \"z\": 1\n}");
-    }
-
-    #[test]
-    fn reconstruct_from_serialized_settings_object() {
-        let mut first = JsonFormatterView::new();
-        first.indent = Indentation::FourSpaces;
-        first.sort_properties = true;
-        let (id, value) = first.persistable_options().unwrap();
-        assert_eq!(id, "JsonFormatter");
-
-        let stored = serde_json::json!({
-            "theme": "dark",
-            "tool_options": { id: value }
-        });
-        let mut second = JsonFormatterView::new();
-        second.restore_options(&stored["tool_options"]["JsonFormatter"]);
-        second.on_data_received(r#"{"z":{"b":1,"a":2},"a":0}"#);
+        let value = view.take_dirty_options().expect("dirty options exported");
         assert_eq!(
-            second.output,
-            "{\n    \"a\": 0,\n    \"z\": {\n        \"a\": 2,\n        \"b\": 1\n    }\n}"
+            value,
+            serde_json::json!({
+                "indent": "four_spaces",
+                "sort_properties": true,
+            })
         );
-        assert_eq!(second.input, r#"{"z":{"b":1,"a":2},"a":0}"#);
-        let persisted = second.persistable_options().unwrap().1;
-        assert!(persisted.get("input").is_none());
-        assert!(!persisted.to_string().contains("\"z\""));
+        assert!(!value.to_string().contains(SAMPLE));
+        assert!(view.take_dirty_options().is_none());
     }
 
     #[test]

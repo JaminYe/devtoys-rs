@@ -3,6 +3,9 @@ use std::thread;
 use std::time::Duration;
 
 use regex::{Captures, Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+
+use crate::options::ToolOptions;
 
 /// Match budget. Pathological compiles or matches fail instead of hanging.
 const MATCH_TIMEOUT: Duration = Duration::from_millis(100);
@@ -11,7 +14,8 @@ const DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 /// Parser nest limit (groups / concatenations).
 const NEST_LIMIT: u32 = 50;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RegexOptions {
     pub all_matches: bool,
     pub ignore_case: bool,
@@ -33,6 +37,8 @@ impl Default for RegexOptions {
         }
     }
 }
+
+impl ToolOptions for RegexOptions {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureGroup {

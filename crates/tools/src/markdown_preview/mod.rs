@@ -1,4 +1,5 @@
 mod helper;
+mod image_loader;
 #[cfg(feature = "gui")]
 mod view;
 

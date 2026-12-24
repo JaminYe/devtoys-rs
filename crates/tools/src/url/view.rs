@@ -1,17 +1,25 @@
+use serde::{Deserialize, Serialize};
+
+use crate::options::{PersistedOptions, ToolOptions};
 use crate::slot::ToolView;
 use crate::ui;
 
-use super::{convert, Conversion, ID};
+use super::{convert, Conversion};
 
 /// Settings JSON `conversion`: `encode` | `decode`. Unknown / missing → Encode, multiline=false.
-const DEFAULT_CONVERSION: Conversion = Conversion::Encode;
-const DEFAULT_MULTILINE: bool = false;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct UrlOptions {
+    conversion: Conversion,
+    multiline: bool,
+}
+
+impl ToolOptions for UrlOptions {}
 
 pub struct UrlView {
     input: String,
     output: String,
-    conversion: Conversion,
-    multiline: bool,
+    options: PersistedOptions<UrlOptions>,
     error: Option<String>,
 }
 
@@ -20,8 +28,7 @@ impl UrlView {
         Self {
             input: String::new(),
             output: String::new(),
-            conversion: Conversion::Encode,
-            multiline: false,
+            options: PersistedOptions::new(),
             error: None,
         }
     }
@@ -32,7 +39,7 @@ impl UrlView {
             self.output.clear();
             return;
         }
-        match convert(&self.input, self.conversion, self.multiline) {
+        match convert(&self.input, self.options.conversion, self.options.multiline) {
             Ok(formatted) => {
                 self.error = None;
                 self.output = formatted;
@@ -48,16 +55,16 @@ impl UrlView {
 impl ToolView for UrlView {
     fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            for (label, value) in [
-                (ui::t("url.encode"), Conversion::Encode),
-                (ui::t("url.decode"), Conversion::Decode),
-            ] {
-                if ui::toggle(ui, self.conversion == value, label).clicked() {
-                    self.conversion = value;
-                    self.recompute();
+            let options_changed = self.options.update(|opts| {
+                for (label, value) in [("编码", Conversion::Encode), ("解码", Conversion::Decode)]
+                {
+                    if ui::toggle(ui, opts.conversion == value, label).clicked() {
+                        opts.conversion = value;
+                    }
                 }
-            }
-            if ui.checkbox(&mut self.multiline, "多行").changed() {
+                ui.checkbox(&mut opts.multiline, "多行");
+            });
+            if options_changed {
                 self.recompute();
             }
             ui::copy_button(ui, self.error.is_none().then_some(self.output.as_str()));
@@ -69,7 +76,7 @@ impl ToolView for UrlView {
             |ui| {
                 input_changed = ui::labeled_code(
                     ui,
-                    ui::t("common.input"),
+                    ui::LABEL_INPUT,
                     "url-in",
                     &mut self.input,
                     "粘贴文本",
@@ -79,7 +86,7 @@ impl ToolView for UrlView {
             |ui| {
                 ui::labeled_code(
                     ui,
-                    ui::t("common.output"),
+                    ui::LABEL_OUTPUT,
                     "url-out",
                     &mut self.output,
                     "编解码结果",
@@ -94,39 +101,13 @@ impl ToolView for UrlView {
 
     fn on_data_received(&mut self, _payload: &str) {}
 
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        Some((
-            ID.to_string(),
-            serde_json::json!({
-                "conversion": conversion_to_settings(self.conversion),
-                "multiline": self.multiline,
-            }),
-        ))
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
+        self.options.take_dirty()
     }
 
     fn restore_options(&mut self, value: &serde_json::Value) {
-        self.conversion =
-            conversion_from_settings(value.get("conversion").and_then(|v| v.as_str()));
-        self.multiline = value
-            .get("multiline")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_MULTILINE);
+        self.options.restore(value);
         self.recompute();
-    }
-}
-
-fn conversion_to_settings(conversion: Conversion) -> &'static str {
-    match conversion {
-        Conversion::Encode => "encode",
-        Conversion::Decode => "decode",
-    }
-}
-
-fn conversion_from_settings(value: Option<&str>) -> Conversion {
-    match value {
-        Some("encode") => Conversion::Encode,
-        Some("decode") => Conversion::Decode,
-        _ => DEFAULT_CONVERSION,
     }
 }
 
@@ -136,45 +117,52 @@ mod tests {
     use crate::slot::ToolView;
 
     #[test]
-    fn persistable_options_are_mode_only() {
+    fn dirty_options_emit_non_sensitive_mode_only() {
         let mut view = UrlView::new();
-        view.conversion = Conversion::Decode;
-        view.multiline = true;
+        assert!(view.take_dirty_options().is_none());
         view.input = "a b".into();
         view.output = "a%20b".into();
-        let (id, value) = view.persistable_options().unwrap();
-        assert_eq!(id, ID);
-        assert_eq!(value["conversion"], "decode");
-        assert_eq!(value["multiline"], true);
-        assert!(value.get("input").is_none());
+        assert!(view.options.update(|opts| {
+            opts.conversion = Conversion::Decode;
+            opts.multiline = true;
+        }));
+        let value = view.take_dirty_options().expect("dirty options exported");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "conversion": "decode",
+                "multiline": true,
+            })
+        );
         assert!(!value.to_string().contains("a b"));
+        assert!(view.take_dirty_options().is_none());
     }
 
     #[test]
-    fn restore_decode_multiline_then_converts() {
+    fn restore_legacy_options_and_single_field_fallback_then_converts() {
         let mut view = UrlView::new();
         view.restore_options(&serde_json::json!({
             "conversion": "decode",
             "multiline": true
         }));
-        assert_eq!(view.conversion, Conversion::Decode);
-        assert!(view.multiline);
+        assert!(view.take_dirty_options().is_none());
+        assert_eq!(view.options.conversion, Conversion::Decode);
+        assert!(view.options.multiline);
         view.input = "a%20b\nc%20d".into();
         view.recompute();
         assert_eq!(view.output, "a b\nc d");
         assert!(view.error.is_none());
-    }
 
-    #[test]
-    fn missing_and_illegal_use_defaults() {
-        let mut view = UrlView::new();
-        view.conversion = Conversion::Decode;
-        view.multiline = true;
-        view.restore_options(&serde_json::json!({ "conversion": "rot13" }));
-        assert_eq!(view.conversion, Conversion::Encode);
-        assert!(!view.multiline);
-        view.input = "a b".into();
+        // Illegal conversion defaults while preserving valid multiline
+        view.restore_options(&serde_json::json!({
+            "conversion": "rot13",
+            "multiline": true
+        }));
+        assert!(view.take_dirty_options().is_none());
+        assert_eq!(view.options.conversion, Conversion::Encode);
+        assert!(view.options.multiline);
+        view.input = "a b\nc d".into();
         view.recompute();
-        assert_eq!(view.output, "a%20b");
+        assert_eq!(view.output, "a%20b\nc%20d");
     }
 }

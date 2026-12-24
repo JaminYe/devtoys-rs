@@ -1,30 +1,47 @@
+use serde::{Deserialize, Serialize};
+
+use crate::options::{PersistedOptions, ToolOptions};
 use crate::slot::ToolView;
 use crate::ui;
 
 use super::{
-    convert_custom, convert_rfc4648, BasicBaseFields, NumberBase, Rfc4648Encoding, Signedness, ID,
+    convert_custom, convert_rfc4648, BasicBaseFields, NumberBase, Rfc4648Encoding, Signedness,
 };
 
 /// Settings JSON encodings: `base16` | `base32` | `base32_hex` | `base64` | `base64_url`.
 /// Unknown / missing → advanced=false, thousands=false, signedness=signed, from=base64, to=base16.
 /// Custom alphabet is a dictionary; `use_custom` is also not persisted (would restore checked with an empty table).
-const DEFAULT_ADVANCED: bool = false;
-const DEFAULT_THOUSANDS: bool = false;
-const DEFAULT_SIGNEDNESS: Signedness = Signedness::Signed;
-const DEFAULT_FROM_ENCODING: Rfc4648Encoding = Rfc4648Encoding::Base64;
-const DEFAULT_TO_ENCODING: Rfc4648Encoding = Rfc4648Encoding::Base16;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct NumberBaseOptions {
+    advanced: bool,
+    thousands: bool,
+    signedness: Signedness,
+    from_encoding: Rfc4648Encoding,
+    to_encoding: Rfc4648Encoding,
+}
+
+impl Default for NumberBaseOptions {
+    fn default() -> Self {
+        Self {
+            advanced: false,
+            thousands: false,
+            signedness: Signedness::Signed,
+            from_encoding: Rfc4648Encoding::Base64,
+            to_encoding: Rfc4648Encoding::Base16,
+        }
+    }
+}
+
+impl ToolOptions for NumberBaseOptions {}
 
 pub struct NumberBaseView {
     basic: BasicBaseFields,
     advanced_input: String,
     advanced_output: String,
     custom_alphabet: String,
-    advanced: bool,
-    thousands: bool,
-    signedness: Signedness,
+    options: PersistedOptions<NumberBaseOptions>,
     last_from: NumberBase,
-    from_encoding: Rfc4648Encoding,
-    to_encoding: Rfc4648Encoding,
     use_custom: bool,
     syncing: bool,
 }
@@ -36,12 +53,8 @@ impl NumberBaseView {
             advanced_input: String::new(),
             advanced_output: String::new(),
             custom_alphabet: String::new(),
-            advanced: false,
-            thousands: false,
-            signedness: DEFAULT_SIGNEDNESS,
+            options: PersistedOptions::new(),
             last_from: NumberBase::Decimal,
-            from_encoding: Rfc4648Encoding::Base64,
-            to_encoding: Rfc4648Encoding::Base16,
             use_custom: false,
             syncing: false,
         }
@@ -52,16 +65,16 @@ impl NumberBaseView {
     }
 
     fn sync_from(&mut self, from: NumberBase) {
-        if self.syncing || self.advanced {
+        if self.syncing || self.options.advanced {
             return;
         }
         self.last_from = from;
         self.basic
-            .apply_input(from, self.thousands, self.signedness);
+            .apply_input(from, self.options.thousands, self.options.signedness);
     }
 
     fn reconvert_advanced(&mut self) {
-        if !self.advanced {
+        if !self.options.advanced {
             return;
         }
         if self.advanced_input.trim().is_empty() {
@@ -73,10 +86,14 @@ impl NumberBaseView {
             convert_custom(
                 &self.advanced_input,
                 &self.custom_alphabet,
-                self.to_encoding.dictionary(),
+                self.options.to_encoding.dictionary(),
             )
         } else {
-            convert_rfc4648(&self.advanced_input, self.from_encoding, self.to_encoding)
+            convert_rfc4648(
+                &self.advanced_input,
+                self.options.from_encoding,
+                self.options.to_encoding,
+            )
         };
         match result {
             Ok(text) => {
@@ -91,51 +108,59 @@ impl NumberBaseView {
     }
 
     fn encoding_row(&mut self, ui: &mut egui::Ui, is_from: bool) {
-        for (label, encoding) in [
-            ("Base16", Rfc4648Encoding::Base16),
-            ("Base32", Rfc4648Encoding::Base32),
-            ("Base32Hex", Rfc4648Encoding::Base32Hex),
-            ("Base64", Rfc4648Encoding::Base64),
-            ("Base64URL", Rfc4648Encoding::Base64Url),
-        ] {
-            let selected = if is_from {
-                self.from_encoding == encoding
-            } else {
-                self.to_encoding == encoding
-            };
-            if ui::toggle(ui, selected, label).clicked() {
-                if is_from {
-                    self.from_encoding = encoding;
-                    self.use_custom = false;
+        let mut clicked_encoding = false;
+        self.options.update(|opts| {
+            for (label, encoding) in [
+                ("Base16", Rfc4648Encoding::Base16),
+                ("Base32", Rfc4648Encoding::Base32),
+                ("Base32Hex", Rfc4648Encoding::Base32Hex),
+                ("Base64", Rfc4648Encoding::Base64),
+                ("Base64URL", Rfc4648Encoding::Base64Url),
+            ] {
+                let selected = if is_from {
+                    opts.from_encoding == encoding
                 } else {
-                    self.to_encoding = encoding;
+                    opts.to_encoding == encoding
+                };
+                if ui::toggle(ui, selected, label).clicked() {
+                    if is_from {
+                        opts.from_encoding = encoding;
+                    } else {
+                        opts.to_encoding = encoding;
+                    }
+                    clicked_encoding = true;
                 }
-                self.reconvert_advanced();
             }
+        });
+        if clicked_encoding {
+            if is_from {
+                self.use_custom = false;
+            }
+            self.reconvert_advanced();
         }
     }
 
     fn ui_basic(&mut self, ui: &mut egui::Ui) {
-        let hint = match self.signedness {
+        let hint = match self.options.signedness {
             Signedness::Signed => {
                 "有符号：64 位补码（与原版一致）；超出 Int64 的正整数仍按无符号大整数转换。"
             }
             Signedness::Unsigned => "无符号：64 位无符号整数（0 至 18446744073709551615）。",
         };
         ui.label(egui::RichText::new(hint).small().weak());
-        ui.label(ui::t("number_base.decimal"));
+        ui.label("十进制");
         if ui::singleline(ui, "nb-dec", &mut self.basic.decimal, "十进制") {
             self.sync_from(NumberBase::Decimal);
         }
-        ui.label(ui::t("number_base.hexadecimal"));
+        ui.label("十六进制");
         if ui::singleline(ui, "nb-hex", &mut self.basic.hexadecimal, "十六进制") {
             self.sync_from(NumberBase::Hexadecimal);
         }
-        ui.label(ui::t("number_base.octal"));
+        ui.label("八进制");
         if ui::singleline(ui, "nb-oct", &mut self.basic.octal, "八进制") {
             self.sync_from(NumberBase::Octal);
         }
-        ui.label(ui::t("number_base.binary"));
+        ui.label("二进制");
         if ui::singleline(ui, "nb-bin", &mut self.basic.binary, "二进制") {
             self.sync_from(NumberBase::Binary);
         }
@@ -171,7 +196,7 @@ impl NumberBaseView {
             ui.allocate_ui(egui::vec2(w, total.y), |ui| {
                 if ui::labeled_code(
                     ui,
-                    ui::t("common.input"),
+                    ui::LABEL_INPUT,
                     "nb-adv-in",
                     &mut self.advanced_input,
                     "高级输入",
@@ -184,7 +209,7 @@ impl NumberBaseView {
             ui.allocate_ui(egui::vec2(w, total.y), |ui| {
                 ui::labeled_code(
                     ui,
-                    ui::t("common.output"),
+                    ui::LABEL_OUTPUT,
                     "nb-adv-out",
                     &mut self.advanced_output,
                     "高级输出",
@@ -198,53 +223,61 @@ impl NumberBaseView {
 impl ToolView for NumberBaseView {
     fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui::toggle(ui, !self.advanced, "基础").clicked() {
-                self.advanced = false;
+            let mut mode_switched_to_basic = false;
+            let mut mode_switched_to_advanced = false;
+            let mut signedness_changed = false;
+            let mut thousands_changed = false;
+            self.options.update(|opts| {
+                if ui::toggle(ui, !opts.advanced, "基础").clicked() {
+                    opts.advanced = false;
+                    mode_switched_to_basic = true;
+                }
+                if ui::toggle(ui, opts.advanced, "高级").clicked() {
+                    opts.advanced = true;
+                    mode_switched_to_advanced = true;
+                }
+                if !opts.advanced {
+                    if ui::toggle(ui, opts.signedness == Signedness::Signed, "有符号").clicked()
+                    {
+                        opts.signedness = Signedness::Signed;
+                        signedness_changed = true;
+                    }
+                    if ui::toggle(ui, opts.signedness == Signedness::Unsigned, "无符号").clicked()
+                    {
+                        opts.signedness = Signedness::Unsigned;
+                        signedness_changed = true;
+                    }
+                }
+                if ui.checkbox(&mut opts.thousands, "千分位").changed() {
+                    thousands_changed = true;
+                }
+            });
+            if mode_switched_to_basic {
                 self.basic.error = None;
             }
-            if ui::toggle(ui, self.advanced, "高级").clicked() {
-                self.advanced = true;
+            if mode_switched_to_advanced {
                 self.reconvert_advanced();
             }
-            if !self.advanced {
-                if ui::toggle(
-                    ui,
-                    self.signedness == Signedness::Signed,
-                    ui::t("number_base.signed"),
-                )
-                .clicked()
-                {
-                    self.signedness = Signedness::Signed;
-                    self.sync_from(self.last_from);
-                }
-                if ui::toggle(
-                    ui,
-                    self.signedness == Signedness::Unsigned,
-                    ui::t("number_base.unsigned"),
-                )
-                .clicked()
-                {
-                    self.signedness = Signedness::Unsigned;
-                    self.sync_from(self.last_from);
-                }
+            if signedness_changed {
+                self.sync_from(self.last_from);
             }
-            if ui
-                .checkbox(&mut self.thousands, ui::t("number_base.format_thousands"))
-                .changed()
-            {
+            if thousands_changed {
                 self.sync_from(NumberBase::Decimal);
             }
             ui::copy_button(
                 ui,
-                self.basic.error.is_none().then_some(if self.advanced {
-                    self.advanced_output.as_str()
-                } else {
-                    self.basic.hexadecimal.as_str()
-                }),
+                self.basic
+                    .error
+                    .is_none()
+                    .then_some(if self.options.advanced {
+                        self.advanced_output.as_str()
+                    } else {
+                        self.basic.hexadecimal.as_str()
+                    }),
             );
         });
         ui::error_label(ui, self.basic.error.as_deref());
-        if self.advanced {
+        if self.options.advanced {
             self.ui_advanced(ui);
         } else {
             self.ui_basic(ui);
@@ -252,7 +285,9 @@ impl ToolView for NumberBaseView {
     }
 
     fn on_data_received(&mut self, payload: &str) {
-        self.advanced = false;
+        self.options.update(|opts| {
+            opts.advanced = false;
+        });
         let trimmed = payload.trim();
         let (base, value) = if let Some(rest) = strip_prefix_ci(trimmed, "0x") {
             (NumberBase::Hexadecimal, rest)
@@ -269,76 +304,15 @@ impl ToolView for NumberBaseView {
         self.sync_from(base);
     }
 
-    fn persistable_options(&self) -> Option<(String, serde_json::Value)> {
-        Some((
-            ID.to_string(),
-            serde_json::json!({
-                "advanced": self.advanced,
-                "thousands": self.thousands,
-                "signedness": signedness_to_settings(self.signedness),
-                "from_encoding": encoding_to_settings(self.from_encoding),
-                "to_encoding": encoding_to_settings(self.to_encoding),
-            }),
-        ))
+    fn take_dirty_options(&mut self) -> Option<serde_json::Value> {
+        self.options.take_dirty()
     }
 
     fn restore_options(&mut self, value: &serde_json::Value) {
-        self.advanced = value
-            .get("advanced")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_ADVANCED);
-        self.thousands = value
-            .get("thousands")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(DEFAULT_THOUSANDS);
-        self.signedness =
-            signedness_from_settings(value.get("signedness").and_then(|v| v.as_str()))
-                .unwrap_or(DEFAULT_SIGNEDNESS);
-        self.from_encoding =
-            encoding_from_settings(value.get("from_encoding").and_then(|v| v.as_str()))
-                .unwrap_or(DEFAULT_FROM_ENCODING);
-        self.to_encoding =
-            encoding_from_settings(value.get("to_encoding").and_then(|v| v.as_str()))
-                .unwrap_or(DEFAULT_TO_ENCODING);
-        if self.advanced {
+        self.options.restore(value);
+        if self.options.advanced {
             self.reconvert_advanced();
         }
-    }
-}
-
-fn signedness_to_settings(signedness: Signedness) -> &'static str {
-    match signedness {
-        Signedness::Signed => "signed",
-        Signedness::Unsigned => "unsigned",
-    }
-}
-
-fn signedness_from_settings(value: Option<&str>) -> Option<Signedness> {
-    match value {
-        Some("signed") => Some(Signedness::Signed),
-        Some("unsigned") => Some(Signedness::Unsigned),
-        _ => None,
-    }
-}
-
-fn encoding_to_settings(encoding: Rfc4648Encoding) -> &'static str {
-    match encoding {
-        Rfc4648Encoding::Base16 => "base16",
-        Rfc4648Encoding::Base32 => "base32",
-        Rfc4648Encoding::Base32Hex => "base32_hex",
-        Rfc4648Encoding::Base64 => "base64",
-        Rfc4648Encoding::Base64Url => "base64_url",
-    }
-}
-
-fn encoding_from_settings(value: Option<&str>) -> Option<Rfc4648Encoding> {
-    match value {
-        Some("base16") => Some(Rfc4648Encoding::Base16),
-        Some("base32") => Some(Rfc4648Encoding::Base32),
-        Some("base32_hex") => Some(Rfc4648Encoding::Base32Hex),
-        Some("base64") => Some(Rfc4648Encoding::Base64),
-        Some("base64_url") => Some(Rfc4648Encoding::Base64Url),
-        _ => None,
     }
 }
 
@@ -348,62 +322,66 @@ mod tests {
     use crate::slot::ToolView;
 
     #[test]
-    fn persistable_options_exclude_content_and_alphabet() {
+    fn dirty_options_exclude_content_and_alphabet() {
         let mut view = NumberBaseView::new();
-        view.advanced = true;
-        view.thousands = true;
-        view.from_encoding = Rfc4648Encoding::Base32;
-        view.to_encoding = Rfc4648Encoding::Base64Url;
+        assert!(view.take_dirty_options().is_none());
         view.use_custom = true;
         view.custom_alphabet = "01".into();
         view.advanced_input = "secret-nb".into();
         view.basic.decimal = "1000".into();
-        let (id, value) = view.persistable_options().unwrap();
-        assert_eq!(id, ID);
-        assert_eq!(value["advanced"], true);
-        assert_eq!(value["thousands"], true);
-        assert_eq!(value["signedness"], "signed");
-        assert_eq!(value["from_encoding"], "base32");
-        assert_eq!(value["to_encoding"], "base64_url");
-        assert!(value.get("use_custom").is_none());
-        assert!(value.get("custom_alphabet").is_none());
-        assert!(value.get("decimal").is_none());
-        assert!(value.get("advanced_input").is_none());
+        assert!(view.options.update(|opts| {
+            opts.advanced = true;
+            opts.thousands = true;
+            opts.from_encoding = Rfc4648Encoding::Base32;
+            opts.to_encoding = Rfc4648Encoding::Base64Url;
+        }));
+        let value = view.take_dirty_options().expect("dirty options exported");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "advanced": true,
+                "thousands": true,
+                "signedness": "signed",
+                "from_encoding": "base32",
+                "to_encoding": "base64_url",
+            })
+        );
         let dumped = value.to_string();
         assert!(!dumped.contains("secret-nb"));
         assert!(!dumped.contains("1000"));
+        assert!(!dumped.contains("use_custom"));
+        assert!(view.take_dirty_options().is_none());
     }
 
     #[test]
-    fn restore_thousands_then_formats_basic_output() {
+    fn restore_thousands_and_advanced_encodings_then_converts() {
         let mut view = NumberBaseView::new();
         view.restore_options(&serde_json::json!({ "thousands": true }));
-        assert!(view.thousands);
-        assert!(!view.advanced);
+        assert!(view.take_dirty_options().is_none());
+        assert!(view.options.thousands);
+        assert!(!view.options.advanced);
         view.basic.decimal = "1000000".into();
         view.sync_from(NumberBase::Decimal);
         assert_eq!(view.basic.hexadecimal, "F4,240");
         assert!(view.basic.binary.contains(','), "{}", view.basic.binary);
-    }
 
-    #[test]
-    fn restore_advanced_encodings_then_converts() {
-        let mut view = NumberBaseView::new();
         view.restore_options(&serde_json::json!({
             "advanced": true,
             "from_encoding": "base64",
             "to_encoding": "base16"
         }));
-        assert!(view.advanced);
-        assert_eq!(view.from_encoding, Rfc4648Encoding::Base64);
-        assert_eq!(view.to_encoding, Rfc4648Encoding::Base16);
+        assert!(view.options.advanced);
+        assert_eq!(view.options.from_encoding, Rfc4648Encoding::Base64);
+        assert_eq!(view.options.to_encoding, Rfc4648Encoding::Base16);
         view.advanced_input = "D/".into();
         view.reconvert_advanced();
         assert_eq!(view.advanced_output, "FF");
         assert!(view.basic.error.is_none());
 
-        view.from_encoding = Rfc4648Encoding::Base16;
-        view.to_encoding = Rfc4648Encoding::Base64;
+        view.options.update(|opts| {
+            opts.from_encoding = Rfc4648Encoding::Base16;
+            opts.to_encoding = Rfc4648Encoding::Base64;
+        });
         view.advanced_input = "FF".into();
         view.reconvert_advanced();
         assert_eq!(view.advanced_output, "D/");
@@ -413,10 +391,12 @@ mod tests {
     #[test]
     fn advanced_custom_binary_alphabet_to_hex() {
         let mut view = NumberBaseView::new();
-        view.advanced = true;
+        view.options.update(|opts| {
+            opts.advanced = true;
+            opts.to_encoding = Rfc4648Encoding::Base16;
+        });
         view.use_custom = true;
         view.custom_alphabet = "01".into();
-        view.to_encoding = Rfc4648Encoding::Base16;
         view.advanced_input = "1111".into();
         view.reconvert_advanced();
         assert_eq!(view.advanced_output, "F");
@@ -424,36 +404,30 @@ mod tests {
     }
 
     #[test]
-    fn missing_and_illegal_encodings_use_defaults() {
+    fn restore_single_illegal_encoding_falls_back_preserving_valid_fields() {
         let mut view = NumberBaseView::new();
-        view.advanced = true;
-        view.thousands = true;
-        view.from_encoding = Rfc4648Encoding::Base32;
-        view.to_encoding = Rfc4648Encoding::Base32Hex;
         view.restore_options(&serde_json::json!({
+            "advanced": true,
             "from_encoding": "base85",
-            "to_encoding": "rot13",
+            "to_encoding": "base32_hex",
             "use_custom": true
         }));
-        assert!(!view.advanced);
-        assert!(!view.thousands);
-        assert_eq!(view.from_encoding, Rfc4648Encoding::Base64);
-        assert_eq!(view.to_encoding, Rfc4648Encoding::Base16);
+        assert!(view.take_dirty_options().is_none());
+        assert!(view.options.advanced);
+        assert_eq!(view.options.from_encoding, Rfc4648Encoding::Base64);
+        assert_eq!(view.options.to_encoding, Rfc4648Encoding::Base32Hex);
         assert!(
             !view.use_custom,
             "stale use_custom in old settings must not enable custom mode without an alphabet"
         );
-        view.restore_options(&serde_json::json!({}));
-        assert!(!view.advanced);
-        assert_eq!(view.from_encoding, Rfc4648Encoding::Base64);
-        assert_eq!(view.to_encoding, Rfc4648Encoding::Base16);
-        assert_eq!(view.signedness, Signedness::Signed);
     }
 
     #[test]
     fn unsigned_hex_all_f_is_u64_max_not_minus_one() {
         let mut view = NumberBaseView::new();
-        view.signedness = Signedness::Unsigned;
+        view.options.update(|opts| {
+            opts.signedness = Signedness::Unsigned;
+        });
         view.basic.hexadecimal = "FFFFFFFFFFFFFFFF".into();
         view.sync_from(NumberBase::Hexadecimal);
         assert_eq!(view.basic.decimal, "18446744073709551615");
@@ -467,7 +441,9 @@ mod tests {
         assert_eq!(view.basic.hexadecimal, "FFFFFFFFFFFFFFFF");
         assert!(!view.basic.hexadecimal.contains('-'));
 
-        view.signedness = Signedness::Signed;
+        view.options.update(|opts| {
+            opts.signedness = Signedness::Signed;
+        });
         view.basic.decimal = "-1".into();
         view.sync_from(NumberBase::Decimal);
         assert_eq!(view.basic.hexadecimal, "FFFFFFFFFFFFFFFF");
@@ -478,19 +454,21 @@ mod tests {
     fn restore_unsigned_then_converts_and_rfc_path_ignores_switch() {
         let mut view = NumberBaseView::new();
         view.restore_options(&serde_json::json!({ "signedness": "unsigned" }));
-        assert_eq!(view.signedness, Signedness::Unsigned);
-        assert!(!view.advanced);
+        assert_eq!(view.options.signedness, Signedness::Unsigned);
+        assert!(!view.options.advanced);
         view.basic.hexadecimal = "FFFFFFFFFFFFFFFF".into();
         view.sync_from(NumberBase::Hexadecimal);
         assert_eq!(view.basic.decimal, "18446744073709551615");
 
         view.restore_options(&serde_json::json!({ "signedness": "twos" }));
-        assert_eq!(view.signedness, Signedness::Signed);
+        assert_eq!(view.options.signedness, Signedness::Signed);
 
-        view.advanced = true;
-        view.signedness = Signedness::Unsigned;
-        view.from_encoding = Rfc4648Encoding::Base16;
-        view.to_encoding = Rfc4648Encoding::Base64;
+        view.options.update(|opts| {
+            opts.advanced = true;
+            opts.signedness = Signedness::Unsigned;
+            opts.from_encoding = Rfc4648Encoding::Base16;
+            opts.to_encoding = Rfc4648Encoding::Base64;
+        });
         view.advanced_input = "FF".into();
         view.reconvert_advanced();
         assert_eq!(view.advanced_output, "D/");

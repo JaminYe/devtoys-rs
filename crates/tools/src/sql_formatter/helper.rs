@@ -1,7 +1,9 @@
+use serde::{Deserialize, Serialize};
+
 pub use crate::indent::Indentation;
 
-/// Names match upstream DevToys `SqlLanguage`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Names match upstream DevToys `SqlLanguage` (serialized as PascalCase).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SqlLanguage {
     #[default]
@@ -30,37 +32,6 @@ impl SqlLanguage {
         Self::MariaDb,
         Self::Db2,
     ];
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "Sql" => Some(Self::Sql),
-            "Tsql" => Some(Self::Tsql),
-            "Spark" => Some(Self::Spark),
-            "RedShift" => Some(Self::RedShift),
-            "PostgreSql" => Some(Self::PostgreSql),
-            "PlSql" => Some(Self::PlSql),
-            "N1ql" => Some(Self::N1ql),
-            "MySql" => Some(Self::MySql),
-            "MariaDb" => Some(Self::MariaDb),
-            "Db2" => Some(Self::Db2),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Sql => "Sql",
-            Self::Tsql => "Tsql",
-            Self::Spark => "Spark",
-            Self::RedShift => "RedShift",
-            Self::PostgreSql => "PostgreSql",
-            Self::PlSql => "PlSql",
-            Self::N1ql => "N1ql",
-            Self::MySql => "MySql",
-            Self::MariaDb => "MariaDb",
-            Self::Db2 => "Db2",
-        }
-    }
 
     pub fn display_name(self) -> &'static str {
         match self {
@@ -502,18 +473,31 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_languages_parse_and_reject_unknown() {
-        assert_eq!(SqlLanguage::ALL.len(), 10);
-        for lang in SqlLanguage::ALL {
-            assert_eq!(
-                SqlLanguage::parse(lang.as_str()),
-                Some(lang),
-                "{}",
-                lang.as_str()
-            );
+    fn all_ten_languages_serde_roundtrip_and_reject_unknown() {
+        let expected = [
+            (SqlLanguage::Sql, "Sql"),
+            (SqlLanguage::Tsql, "Tsql"),
+            (SqlLanguage::Spark, "Spark"),
+            (SqlLanguage::RedShift, "RedShift"),
+            (SqlLanguage::PostgreSql, "PostgreSql"),
+            (SqlLanguage::PlSql, "PlSql"),
+            (SqlLanguage::N1ql, "N1ql"),
+            (SqlLanguage::MySql, "MySql"),
+            (SqlLanguage::MariaDb, "MariaDb"),
+            (SqlLanguage::Db2, "Db2"),
+        ];
+        assert_eq!(SqlLanguage::ALL.len(), expected.len());
+        for (lang, wire) in expected {
+            let encoded = serde_json::to_value(lang).unwrap();
+            assert_eq!(encoded, serde_json::json!(wire));
+            let decoded: SqlLanguage = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, lang);
         }
         for name in ["sql", "TSQL", "Oracle", "Postgres", ""] {
-            assert_eq!(SqlLanguage::parse(name), None, "{name}");
+            assert!(
+                serde_json::from_value::<SqlLanguage>(serde_json::json!(name)).is_err(),
+                "{name}"
+            );
         }
     }
 
